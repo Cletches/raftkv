@@ -1,0 +1,185 @@
+# raftkv v1 design
+
+Status: approved 2026-12-03.
+
+## Goals and non-goals
+
+v1 is a 5-node Raft cluster in Go that elects a leader, replicates a log to every follower, and applies committed entries to an in-memory key-value store. A write succeeds only after a majority has stored it on disk.
+
+**In scope**
+
+- Leader election with randomized timeouts
+- Log replication to all followers, with the commit rule from the Raft paper
+- Durable state (term, vote, log) that survives a crash and restart
+- A KV state machine with `Put`, `Get`, `Delete`
+- Linearizable writes and reads, with retries that don't apply twice
+- Tests that partition, delay, and crash nodes, plus a linearizability check
+- A `docker compose` demo that starts 5 nodes, plus a script that kills the leader
+
+**Out of scope for v1**
+
+- Snapshots and log compaction (the log grows without bound)
+- Cluster membership changes (the peer list is fixed at startup)
+- ReadIndex reads (planned for phase 2) and lease-based reads
+- Multi-Raft, sharding, auth, TLS
+
+## Architecture
+
+Each node is one Go binary with five parts. Only `internal/raft` knows the protocol, so the KV layer and the transport can be tested on their own.
+
+```
+            kvctl client  (Put / Get / Delete)
+                 |
+                 v  requests
+ +-------------- raftkv node (cmd/raftkv) ------------------+
+ |  API server              --->  KV state machine          |
+ |  leader redirect,               internal/kv, in-memory   |
+ |  client dedupe,                 map, applies committed   |
+ |  waits until applied            entries                  |
+ |        | propose                    ^ apply              |
+ |        v                            |                    |
+ |  Raft core (internal/raft) ---------+---> Storage        |
+ |  election, replication,                  state file:     |
+ |  commit rule, apply loop                 term, vote;     |
+ |        ^                                 log file with   |
+ |        v                                 CRC, fsync      |
+ |  Transport (gRPC)                                        |
+ |  RequestVote, AppendEntries, 100 ms RPC timeout          |
+ +--------|-------------------------------------------------+
+          v
+     4 other nodes (5-node cluster, over gRPC)
+```
+
+A client request enters the API server, which proposes it to the Raft core. The core persists to storage, replicates through the transport to the peers, and applies committed entries to the KV map. Nodes talk over gRPC, with the RPCs defined in one proto file. The cluster is 5 nodes, and the peer list is static and comes from a config file at startup.
+
+## Leader election
+
+Every node is a follower, a candidate, or a leader. Within one term at most one leader can win, because each node casts at most one vote per term and stores that vote on disk before it replies.
+
+**Timing** (from section 9.3 of the Raft paper: broadcast time ≪ election timeout ≪ mean time between failures)
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Election timeout | random in 150–300 ms, re-drawn on every reset | The paper's recommended range; randomness keeps split votes rare |
+| Heartbeat interval | 50 ms | Well under the 150 ms minimum timeout, so a healthy leader is never mistaken for a dead one (our choice; the paper gives no exact number) |
+| RPC timeout | 100 ms | Shorter than the minimum election timeout, so one hung peer can't block a round (our choice) |
+
+**Rules**
+
+1. A follower resets its election timer only when it gets a valid AppendEntries from the current leader or grants a vote. A rejected RPC does not reset it.
+2. When the timer fires, the node increments `currentTerm`, votes for itself, persists both, and sends RequestVote to every peer in parallel.
+3. A node grants a vote only if the candidate's term ≥ its own, it hasn't voted for someone else this term, and the candidate's log is at least as up to date. Up to date means a higher last-entry term, or the same last-entry term and a last index ≥ its own.
+4. A candidate becomes leader when it holds votes from a majority, counting itself. It immediately sends heartbeats.
+5. Any RPC, request or reply, that carries a higher term makes the node adopt that term, clear `votedFor`, and step down to follower.
+6. A candidate that sees an AppendEntries from a leader with term ≥ its own steps down to follower.
+
+## Log replication and commit
+
+The leader is the only node that accepts writes. An entry is committed once a majority has it on disk and it is from the leader's current term. Only then is it applied, and only then does the client get a success.
+
+**AppendEntries** carries `term`, `leaderId`, `prevLogIndex`, `prevLogTerm`, `entries[]`, `leaderCommit`. An empty `entries[]` is a heartbeat.
+
+**Follower rules**
+
+1. Reject if `term` < `currentTerm`.
+2. Reject if the log has no entry at `prevLogIndex` with term `prevLogTerm`. This is the consistency check, and skipping it breaks Log Matching.
+3. If an existing entry conflicts with a new one (same index, different term), delete it and everything after it. Never truncate entries that match, because a delayed, stale RPC would erase committed data.
+4. Append any new entries, fsync, then reply success.
+5. Set `commitIndex = min(leaderCommit, index of last new entry)`.
+
+**Leader rules**
+
+1. Keep `nextIndex` and `matchIndex` per follower. After election, `nextIndex` = last log index + 1 and `matchIndex` = 0.
+2. On rejection, decrement `nextIndex` and retry. v1 may add the paper's faster backup (follower returns its conflicting term and the first index of that term) if tests show slow catch-up.
+3. On success, set `matchIndex` to `prevLogIndex + len(entries)` and `nextIndex` to `matchIndex + 1`.
+4. Advance `commitIndex` to the highest N where a majority has `matchIndex ≥ N` **and** `log[N].term == currentTerm`. The term check is the Figure 8 rule: without it, a new leader can "commit" an old entry that a later leader overwrites.
+5. Right after election, append one no-op entry in the new term, so earlier entries can commit without waiting for a client write.
+
+**Apply loop.** One goroutine applies entries from `lastApplied + 1` up to `commitIndex` in order, then wakes the client request waiting on that index. If a different entry lands at that index (leadership changed), the waiting request fails with "not leader" and the client retries.
+
+## Persistence and crash safety
+
+`currentTerm`, `votedFor`, and the log hit disk with fsync before the node answers any RPC that depends on them. Without the fsync, a crash after replying loses a vote or an acknowledged entry, and two leaders or a lost commit become possible.
+
+- **State file:** `currentTerm` and `votedFor`, written to a temp file, fsynced, renamed over the old file, then the directory is fsynced.
+- **Log:** an append-only file of length-prefixed records, each with a CRC32. Truncation after a conflict rewrites the tail and fsyncs.
+- **Restart:** load the state file, replay the log, and stop at the first record with a bad CRC (a torn write). Start as a follower with `commitIndex = 0`. The KV store is rebuilt by re-applying the log as the leader re-commits it.
+- **Not persisted:** `commitIndex`, `lastApplied`, `nextIndex`, `matchIndex`, and the KV map. All of them are rebuilt from the log.
+
+## KV store and client API
+
+Every operation, reads included, goes through the Raft log in v1. That makes reads linearizable with no extra protocol, at the cost of one log round trip per read. Phase 2 replaces this with ReadIndex.
+
+| Operation | Arguments | Returns |
+| --- | --- | --- |
+| `Put` | key, value, clientId, seq | ok, or not-leader with a leader hint |
+| `Get` | key, clientId, seq | value or not-found, or not-leader |
+| `Delete` | key, clientId, seq | ok, or not-leader |
+
+- **Leader discovery:** a client tries any node. A follower answers "not leader" with the leader's id when it knows it. The client retries there, or another node after a timeout.
+- **Exactly-once writes:** the state machine keeps the last `seq` and result per `clientId`. A retried request with a `seq` it has already applied returns the stored result instead of applying twice.
+- **Waiting:** the leader appends the command, then waits for that index to be applied. If leadership is lost first, it returns "not leader" rather than a guess.
+- **Never:** return success for a write that isn't committed, or serve a `Get` from a node's local map without going through the log.
+
+## Safety invariants and bugs to avoid
+
+The code must keep the five properties from Figure 3 of the Raft paper. The tests check them directly, not just the KV results.
+
+| Invariant | Meaning | What breaks it |
+| --- | --- | --- |
+| Election Safety | At most one leader per term | Vote not persisted before replying; voting twice in a term |
+| Leader Append-Only | A leader never overwrites or deletes its own entries | Leader applying follower truncation logic to itself |
+| Log Matching | Same index and term means identical logs up to that point | Skipping the `prevLogIndex`/`prevLogTerm` check |
+| Leader Completeness | A committed entry is in every later leader's log | Granting votes without the up-to-date log check |
+| State Machine Safety | No two nodes apply different commands at one index | Committing old-term entries by counting replicas (Figure 8) |
+
+An earlier attempt at this project had these bugs. Each gets a test before v1 ships:
+
+- [ ] Unacknowledged writes returned as success
+- [ ] Votes granted with no log check
+- [ ] No `prevLog` consistency check
+- [ ] No heartbeats
+- [ ] No fsync
+- [ ] Stale reads served from a follower or deposed leader
+- [ ] RPCs with no timeout
+
+## Testing plan
+
+Most Raft bugs only show up under partitions and crashes, so the core runs against a simulated network that tests control. Happy-path tests alone prove nothing.
+
+1. **Unit tests** for each RPC handler: vote rules, the consistency check, truncation, the commit rule including Figure 8.
+2. **In-process cluster** with a fake transport that can drop, delay, reorder, and partition messages. It runs 3 and 5 nodes in one test binary.
+3. **Scenarios:** leader crash, follower crash, minority and majority partitions, a partitioned old leader rejoining, and restart from disk at random points.
+4. **Invariant checks** after every step: at most one leader per term, and identical committed prefixes on all nodes.
+5. **Linearizability:** record every client call with start and end times, then check the history with [Porcupine](https://github.com/anishathalye/porcupine).
+6. **Always** run `go test -race`, and run the random scenarios many times with different seeds.
+
+## Milestones
+
+The plan has no slack: each stage gets about a week, and replication is the one most likely to overrun. If it slips past Dec 22, cut the docker demo, not the tests.
+
+| Stage | Dates (2026) |
+| --- | --- |
+| Design doc agreed | Dec 3 – Dec 7 |
+| Election + simulated network | Dec 8 – Dec 13 |
+| Replication + disk | Dec 14 – Dec 20 |
+| KV store + client | Dec 21 – Dec 26 |
+| Tests, README, demo | Dec 27 – Dec 30 |
+| Publish the repo | Dec 31 |
+
+Each stage ends with its tests green under `-race`; nothing moves on with failing scenarios.
+
+## Decisions
+
+Decided 2026-12-03:
+
+| Question | Decision |
+| --- | --- |
+| Transport | gRPC, with the RPCs in one proto file |
+| Log storage | Hand-written append-only file with CRC32 records |
+| Cluster size | Fixed at 5 nodes, which tolerates 2 failures |
+| Reads | Through the log in v1; ReadIndex in phase 2 |
+| Demo | `docker compose` with 5 nodes and a kill-the-leader script |
+| Old code | Start fully clean, reuse nothing |
+| Module path | `github.com/Cletches/raftkv` |
+| License | MIT |
