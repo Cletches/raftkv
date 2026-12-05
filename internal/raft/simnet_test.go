@@ -3,13 +3,12 @@ package raft
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/Cletches/raftkv/internal/storage"
 )
 
 var errUnreachable = errors.New("simnet: peer unreachable")
@@ -20,6 +19,7 @@ type simNet struct {
 	mu        sync.Mutex
 	nodes     map[string]*Node
 	connected map[string]bool
+	group     map[string]int // nodes talk only within the same group
 	rng       *rand.Rand
 	dropRate  float64       // chance a request or reply is lost
 	maxDelay  time.Duration // each request waits up to this long
@@ -29,6 +29,7 @@ func newSimNet(seed int64) *simNet {
 	return &simNet{
 		nodes:     map[string]*Node{},
 		connected: map[string]bool{},
+		group:     map[string]int{},
 		rng:       rand.New(rand.NewSource(seed)),
 	}
 }
@@ -50,7 +51,7 @@ func (s *simNet) setConnected(id string, up bool) {
 func (s *simNet) route(from, to string) (*Node, time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.connected[from] || !s.connected[to] {
+	if !s.connected[from] || !s.connected[to] || s.group[from] != s.group[to] {
 		return nil, 0
 	}
 	if s.dropRate > 0 && s.rng.Float64() < s.dropRate {
@@ -115,11 +116,17 @@ type cluster struct {
 	t      *testing.T
 	net    *simNet
 	ids    []string
-	stores map[string]*storage.MemStateStore
+	stores map[string]*memStable
+	logs   map[string]*memLog
 	seed   int64
 
 	mu    sync.Mutex
 	nodes map[string]*Node
+
+	// What each node has applied, and the entry applied at each index by
+	// anyone. Two different entries at one index break State Machine Safety.
+	applied   map[string][]LogEntry
+	committed map[uint64]LogEntry
 
 	// Election Safety monitor: the leader seen for each term.
 	leaderOf  map[uint64]string
@@ -133,7 +140,10 @@ func newCluster(t *testing.T, size int, seed int64) *cluster {
 	c := &cluster{
 		t:         t,
 		net:       newSimNet(seed),
-		stores:    map[string]*storage.MemStateStore{},
+		stores:    map[string]*memStable{},
+		logs:      map[string]*memLog{},
+		applied:   map[string][]LogEntry{},
+		committed: map[uint64]LogEntry{},
 		seed:      seed,
 		nodes:     map[string]*Node{},
 		leaderOf:  map[uint64]string{},
@@ -144,7 +154,8 @@ func newCluster(t *testing.T, size int, seed int64) *cluster {
 		c.ids = append(c.ids, string(rune('a'+i)))
 	}
 	for _, id := range c.ids {
-		c.stores[id] = &storage.MemStateStore{}
+		c.stores[id] = &memStable{}
+		c.logs[id] = &memLog{}
 		c.startNode(id)
 	}
 	go c.watch()
@@ -160,6 +171,8 @@ func (c *cluster) startNode(id string) {
 		Peers:     c.ids,
 		Transport: &simTransport{net: c.net, from: id},
 		Stable:    c.stores[id],
+		Log:       c.logs[id],
+		Apply:     func(e LogEntry) { c.onApply(id, e) },
 		Seed:      c.seed,
 	})
 	if err != nil {
@@ -167,6 +180,7 @@ func (c *cluster) startNode(id string) {
 	}
 	c.mu.Lock()
 	c.nodes[id] = n
+	c.applied[id] = nil // the state machine is rebuilt from the log
 	c.mu.Unlock()
 	c.net.mu.Lock()
 	c.net.nodes[id] = n
@@ -188,6 +202,21 @@ func (c *cluster) node(id string) *Node {
 	defer c.mu.Unlock()
 	return c.nodes[id]
 }
+
+// partition splits the cluster: nodes in side can talk to each other but
+// not to anyone else. heal puts everyone back in one group.
+func (c *cluster) partition(side ...string) {
+	c.net.mu.Lock()
+	defer c.net.mu.Unlock()
+	for _, id := range c.ids {
+		c.net.group[id] = 0
+	}
+	for _, id := range side {
+		c.net.group[id] = 1
+	}
+}
+
+func (c *cluster) heal() { c.partition() }
 
 func (c *cluster) disconnect(id string) { c.net.setConnected(id, false) }
 func (c *cluster) connect(id string)    { c.net.setConnected(id, true) }
@@ -234,7 +263,7 @@ func (c *cluster) shutdown() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.violation != "" {
-		c.t.Errorf("Election Safety violated: %s", c.violation)
+		c.t.Errorf("safety violated: %s", c.violation)
 	}
 }
 
@@ -286,4 +315,83 @@ func (c *cluster) checkNoLeader() {
 func (c *cluster) term(id string) uint64 {
 	term, _, _ := c.node(id).Status()
 	return term
+}
+
+func (c *cluster) onApply(id string, e LogEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if want := uint64(len(c.applied[id]) + 1); e.Index != want && c.violation == "" {
+		c.violation = fmt.Sprintf("%s applied index %d, expected %d (out of order or skipped)", id, e.Index, want)
+	}
+	if prev, ok := c.committed[e.Index]; ok && (prev.Term != e.Term || string(prev.Command) != string(e.Command)) && c.violation == "" {
+		c.violation = fmt.Sprintf("State Machine Safety: index %d applied as term %d %q by one node and term %d %q by %s",
+			e.Index, prev.Term, prev.Command, e.Term, e.Command, id)
+	}
+	c.committed[e.Index] = e
+	c.applied[id] = append(c.applied[id], e)
+}
+
+// appliedCmds returns the non-empty commands a node has applied, in order.
+func (c *cluster) appliedCmds(id string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, e := range c.applied[id] {
+		if len(e.Command) > 0 {
+			out = append(out, string(e.Command))
+		}
+	}
+	return out
+}
+
+// propose submits cmd through whichever node is leader, retrying for up to
+// timeout until the command is applied on every connected node. It returns
+// the index it committed at.
+func (c *cluster) propose(cmd string, timeout time.Duration) uint64 {
+	c.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for _, id := range c.ids {
+			if !c.isConnected(id) {
+				continue
+			}
+			idx, term, ok, err := c.node(id).Propose([]byte(cmd))
+			if err != nil || !ok {
+				continue
+			}
+			// Wait up to 1s for this attempt to commit everywhere.
+			wait := time.Now().Add(time.Second)
+			for time.Now().Before(wait) {
+				if c.appliedEverywhere(idx, term, cmd) {
+					return idx
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			break // leadership may have changed; look again
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c.t.Fatalf("command %q was not applied on every connected node within %v", cmd, timeout)
+	return 0
+}
+
+func (c *cluster) appliedEverywhere(idx, term uint64, cmd string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, id := range c.ids {
+		if !c.isConnectedLocked(id) {
+			continue
+		}
+		a := c.applied[id]
+		if uint64(len(a)) < idx || a[idx-1].Term != term || string(a[idx-1].Command) != cmd {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *cluster) isConnectedLocked(id string) bool {
+	c.net.mu.Lock()
+	defer c.net.mu.Unlock()
+	return c.net.connected[id]
 }
