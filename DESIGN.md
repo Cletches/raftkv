@@ -135,7 +135,7 @@ The code must keep the five properties from Figure 3 of the Raft paper. The test
 
 An earlier attempt at this project had these bugs. Each gets a test before v1 ships:
 
-- [ ] Unacknowledged writes returned as success
+- [x] Unacknowledged writes returned as success
 - [x] Votes granted with no log check
 - [x] No `prevLog` consistency check
 - [x] No heartbeats
