@@ -88,5 +88,15 @@ type StableStore interface {
 	SaveState(term uint64, votedFor string) error
 }
 
+// LogStore holds the replicated log on disk. Entries start at index 1 and
+// have no gaps. Append and TruncateFrom must not return until the change
+// is durable (fsynced): a follower replies success right after Append.
+type LogStore interface {
+	Load() ([]LogEntry, error)
+	Append(entries []LogEntry) error
+	// TruncateFrom deletes the entry at index and all later entries.
+	TruncateFrom(index uint64) error
+}
+
 // ErrStopped is returned by RPC handlers after the node has been stopped.
 var ErrStopped = errors.New("raft: node stopped")

@@ -14,30 +14,38 @@ const tickInterval = 10 * time.Millisecond
 
 // Node is one member of a Raft cluster.
 //
-// Stage 1 covers leader election and heartbeats. Log replication, commit,
-// and the apply loop come in stage 2 (see DESIGN.md).
+// It covers leader election, log replication, the commit rule, and the
+// apply loop. Client handling and the KV state machine sit on top of it
+// (see DESIGN.md).
 type Node struct {
 	cfg   Config
 	peers []string // every other node's ID
 
 	mu sync.Mutex
 
-	// Durable state. Changed only through persist, which writes to the
-	// StableStore before memory, so we never act on a term or vote that a
-	// crash could lose.
+	// Durable state. Changed only through persistLocked, appendLocked, and
+	// truncateLocked, which write to disk before memory, so the node never
+	// acts on a term, vote, or entry that a crash could lose.
 	currentTerm uint64
 	votedFor    string
-
-	// The log. log[0] is a sentinel with term 0. In stage 1 nothing appends
-	// to it, but elections already compare logs so the vote rule is real.
+	// log[0] is a sentinel with index 0 and term 0, so log[i].Index == i.
 	log []LogEntry
 
-	state            State
-	leaderID         string
+	// Volatile state.
+	state       State
+	leaderID    string
+	commitIndex uint64
+	lastApplied uint64
+
+	// Leader-only state, reset on every election win.
+	nextIndex  map[string]uint64
+	matchIndex map[string]uint64
+
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
 	rng              *rand.Rand
 
+	applyCh chan struct{} // wakes the apply loop; buffered, size 1
 	stopped bool
 	stopCh  chan struct{}
 	wg      sync.WaitGroup
@@ -54,13 +62,28 @@ func NewNode(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("raft: load state: %w", err)
 	}
+	stored, err := c.Log.Load()
+	if err != nil {
+		return nil, fmt.Errorf("raft: load log: %w", err)
+	}
+	log := make([]LogEntry, 1, len(stored)+1)
+	for i, e := range stored {
+		if e.Index != uint64(i+1) {
+			return nil, fmt.Errorf("raft: log entry %d has index %d", i+1, e.Index)
+		}
+		if e.Term > term {
+			return nil, fmt.Errorf("raft: log entry %d has term %d, newer than stored term %d", e.Index, e.Term, term)
+		}
+		log = append(log, e)
+	}
 	n := &Node{
 		cfg:         c,
 		currentTerm: term,
 		votedFor:    votedFor,
-		log:         []LogEntry{{Index: 0, Term: 0}},
+		log:         log,
 		state:       Follower,
 		rng:         rand.New(rand.NewSource(c.Seed)),
+		applyCh:     make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
 	}
 	for _, p := range c.Peers {
@@ -72,18 +95,21 @@ func NewNode(cfg Config) (*Node, error) {
 	return n, nil
 }
 
-// Start runs the background loop that fires elections and heartbeats.
+// Start runs the background loops: one fires elections and heartbeats, the
+// other applies committed entries.
 func (n *Node) Start() {
 	n.mu.Lock()
 	n.resetElectionTimerLocked()
 	n.mu.Unlock()
 
-	n.wg.Add(1)
+	n.wg.Add(2)
 	go n.run()
+	go n.applyLoop()
 }
 
-// Stop halts the node and waits for its loop to exit. After Stop the RPC
-// handlers return ErrStopped. Stop is safe to call more than once.
+// Stop halts the node and waits for its loops to exit. After Stop the RPC
+// handlers return ErrStopped and Propose refuses. Stop is safe to call more
+// than once.
 func (n *Node) Stop() {
 	n.mu.Lock()
 	if n.stopped {
@@ -103,8 +129,41 @@ func (n *Node) Status() (term uint64, state State, leaderID string) {
 	return n.currentTerm, n.state, n.leaderID
 }
 
+// CommitIndex reports the highest index the node knows is committed.
+func (n *Node) CommitIndex() uint64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.commitIndex
+}
+
 // ID returns the node's ID.
 func (n *Node) ID() string { return n.cfg.ID }
+
+// Propose appends a command to the leader's log and starts replicating it.
+// It returns the index and term the entry got. A true isLeader does not
+// mean the entry will commit: leadership can be lost first. Callers learn
+// the outcome from Apply: the entry committed only if the entry applied at
+// that index has the same term.
+func (n *Node) Propose(cmd []byte) (index, term uint64, isLeader bool, err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stopped {
+		return 0, 0, false, ErrStopped
+	}
+	if n.state != Leader {
+		return 0, 0, false, nil
+	}
+	e := LogEntry{Index: n.lastLogIndexLocked() + 1, Term: n.currentTerm, Command: cmd}
+	if err := n.appendLocked([]LogEntry{e}); err != nil {
+		return 0, 0, true, err
+	}
+	n.matchIndex[n.cfg.ID] = e.Index
+	n.advanceCommitLocked() // a 1-node cluster commits on its own
+	for _, peer := range n.peers {
+		n.replicateLocked(peer)
+	}
+	return e.Index, e.Term, true, nil
+}
 
 func (n *Node) run() {
 	defer n.wg.Done()
@@ -129,7 +188,7 @@ func (n *Node) tick(now time.Time) {
 	switch n.state {
 	case Leader:
 		if !now.Before(n.nextHeartbeat) {
-			n.broadcastHeartbeatLocked()
+			n.broadcastLocked()
 		}
 	default:
 		if !now.Before(n.electionDeadline) {
@@ -201,35 +260,80 @@ func (n *Node) becomeLeaderLocked() {
 	n.state = Leader
 	n.leaderID = n.cfg.ID
 	n.logf("became leader for term %d", n.currentTerm)
-	n.broadcastHeartbeatLocked()
+
+	last := n.lastLogIndexLocked()
+	n.nextIndex = make(map[string]uint64, len(n.peers))
+	n.matchIndex = make(map[string]uint64, len(n.cfg.Peers))
+	for _, p := range n.peers {
+		n.nextIndex[p] = last + 1
+		n.matchIndex[p] = 0
+	}
+	n.matchIndex[n.cfg.ID] = last
+
+	// A no-op in the new term lets entries from earlier terms commit
+	// without waiting for a client write (DESIGN.md, leader rule 5).
+	noop := LogEntry{Index: last + 1, Term: n.currentTerm}
+	if err := n.appendLocked([]LogEntry{noop}); err != nil {
+		// Without it on disk we cannot lead safely. Step back and let the
+		// election timer try again.
+		n.logf("persist no-op failed: %v", err)
+		n.state = Follower
+		n.leaderID = ""
+		n.resetElectionTimerLocked()
+		return
+	}
+	n.matchIndex[n.cfg.ID] = noop.Index
+	n.advanceCommitLocked()
+	n.broadcastLocked()
 }
 
 func (n *Node) hasMajority(votes int) bool {
 	return votes > len(n.cfg.Peers)/2
 }
 
-// --- heartbeats ----------------------------------------------------------
+// --- replication ---------------------------------------------------------
 
-func (n *Node) broadcastHeartbeatLocked() {
+// broadcastLocked sends every follower whatever it is missing, or an empty
+// heartbeat if it is up to date.
+func (n *Node) broadcastLocked() {
 	n.nextHeartbeat = time.Now().Add(n.cfg.HeartbeatInterval)
-	args := &AppendEntriesArgs{
-		Term:         n.currentTerm,
-		LeaderID:     n.cfg.ID,
-		PrevLogIndex: n.lastLogIndexLocked(),
-		PrevLogTerm:  n.lastLogTermLocked(),
-	}
 	for _, peer := range n.peers {
-		go n.sendHeartbeat(peer, args)
+		n.replicateLocked(peer)
 	}
 }
 
-func (n *Node) sendHeartbeat(peer string, args *AppendEntriesArgs) {
+// replicateLocked sends one AppendEntries to peer, starting at its
+// nextIndex, in the background.
+func (n *Node) replicateLocked(peer string) {
+	next := n.nextIndex[peer]
+	last := n.lastLogIndexLocked()
+	if next < 1 {
+		next = 1
+	}
+	if next > last+1 {
+		next = last + 1
+	}
+	end := min(last+1, next+uint64(n.cfg.MaxEntriesPerAppend))
+	args := &AppendEntriesArgs{
+		Term:         n.currentTerm,
+		LeaderID:     n.cfg.ID,
+		PrevLogIndex: next - 1,
+		PrevLogTerm:  n.log[next-1].Term,
+		// Copy: the slice is read after the lock is released.
+		Entries:      append([]LogEntry(nil), n.log[next:end]...),
+		LeaderCommit: n.commitIndex,
+	}
+	go n.sendAppend(peer, args)
+}
+
+func (n *Node) sendAppend(peer string, args *AppendEntriesArgs) {
 	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.RPCTimeout)
 	defer cancel()
 	reply, err := n.cfg.Transport.AppendEntries(ctx, peer, args)
 	if err != nil {
-		return
+		return // the next heartbeat retries
 	}
+
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.stopped {
@@ -237,6 +341,102 @@ func (n *Node) sendHeartbeat(peer string, args *AppendEntriesArgs) {
 	}
 	if reply.Term > n.currentTerm {
 		n.stepDownLocked(reply.Term)
+		return
+	}
+	// Ignore replies from an earlier term or after losing leadership.
+	if n.state != Leader || n.currentTerm != args.Term {
+		return
+	}
+	if reply.Success {
+		match := args.PrevLogIndex + uint64(len(args.Entries))
+		// Replies can arrive out of order; never move backwards.
+		if match > n.matchIndex[peer] {
+			n.matchIndex[peer] = match
+		}
+		if match+1 > n.nextIndex[peer] {
+			n.nextIndex[peer] = match + 1
+		}
+		n.advanceCommitLocked()
+		if n.nextIndex[peer] <= n.lastLogIndexLocked() {
+			n.replicateLocked(peer) // more to send
+		}
+		return
+	}
+	// The consistency check failed: back up one entry and retry right away.
+	// Only react if nextIndex still points where this request did, so a
+	// stale rejection doesn't push it back twice.
+	if n.nextIndex[peer] == args.PrevLogIndex+1 && args.PrevLogIndex > 0 {
+		n.nextIndex[peer] = args.PrevLogIndex
+		n.replicateLocked(peer)
+	}
+}
+
+// advanceCommitLocked moves commitIndex to the highest index stored on a
+// majority, but only through an entry of the current term. That term check
+// is the Figure 8 rule: counting replicas of an older-term entry is not
+// enough, because a later leader could still overwrite it.
+func (n *Node) advanceCommitLocked() {
+	for idx := n.lastLogIndexLocked(); idx > n.commitIndex; idx-- {
+		if n.log[idx].Term != n.currentTerm {
+			// Earlier indexes are older terms too (terms never decrease
+			// along the log), so none of them can be committed by count.
+			return
+		}
+		count := 0
+		for _, id := range n.cfg.Peers {
+			if n.matchIndex[id] >= idx {
+				count++
+			}
+		}
+		if n.hasMajority(count) {
+			n.setCommitLocked(idx)
+			return
+		}
+	}
+}
+
+func (n *Node) setCommitLocked(idx uint64) {
+	if idx <= n.commitIndex {
+		return
+	}
+	n.commitIndex = idx
+	select {
+	case n.applyCh <- struct{}{}:
+	default: // already signalled
+	}
+}
+
+// --- apply loop ----------------------------------------------------------
+
+func (n *Node) applyLoop() {
+	defer n.wg.Done()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case <-n.applyCh:
+		}
+		n.mu.Lock()
+		var batch []LogEntry
+		if n.commitIndex > n.lastApplied {
+			batch = append(batch, n.log[n.lastApplied+1:n.commitIndex+1]...)
+			n.lastApplied = n.commitIndex
+		}
+		n.mu.Unlock()
+
+		// Apply runs without the lock so a slow state machine can't stall
+		// elections or replication. Order is safe: only this goroutine
+		// applies.
+		for _, e := range batch {
+			select {
+			case <-n.stopCh:
+				return
+			default:
+			}
+			if n.cfg.Apply != nil {
+				n.cfg.Apply(e)
+			}
+		}
 	}
 }
 
@@ -273,9 +473,7 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) (*RequestVoteReply, erro
 	return &RequestVoteReply{Term: n.currentTerm, VoteGranted: true}, nil
 }
 
-// HandleAppendEntries processes an AppendEntries call from a leader. In
-// stage 1 it handles heartbeats only: it checks the term and the log
-// consistency, and does not append entries yet.
+// HandleAppendEntries processes an AppendEntries call from a leader.
 func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -301,9 +499,40 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply
 	n.leaderID = args.LeaderID
 	n.resetElectionTimerLocked()
 
+	// Consistency check: we must hold the entry just before the new ones.
 	if args.PrevLogIndex > n.lastLogIndexLocked() || n.log[args.PrevLogIndex].Term != args.PrevLogTerm {
 		return &AppendEntriesReply{Term: n.currentTerm}, nil
 	}
+
+	// Skip entries we already have. Truncate only at a real conflict (same
+	// index, different term): a delayed, stale request whose entries all
+	// match must not cut off entries that came after it.
+	newEntries := args.Entries
+	for i, e := range args.Entries {
+		if e.Index > n.lastLogIndexLocked() {
+			newEntries = args.Entries[i:]
+			break
+		}
+		if n.log[e.Index].Term != e.Term {
+			if e.Index <= n.commitIndex {
+				panic(fmt.Sprintf("raft: %s asked to overwrite committed entry %d", n.cfg.ID, e.Index))
+			}
+			if err := n.truncateLocked(e.Index); err != nil {
+				return nil, err
+			}
+			newEntries = args.Entries[i:]
+			break
+		}
+		newEntries = nil
+	}
+	if err := n.appendLocked(newEntries); err != nil {
+		return nil, err
+	}
+
+	// Everything up to the last entry in this request now matches the
+	// leader, so it is safe to commit up to there.
+	lastNew := args.PrevLogIndex + uint64(len(args.Entries))
+	n.setCommitLocked(min(args.LeaderCommit, lastNew))
 	return &AppendEntriesReply{Term: n.currentTerm, Success: true}, nil
 }
 
@@ -338,6 +567,30 @@ func (n *Node) persistLocked(term uint64, votedFor string) error {
 	}
 	n.currentTerm = term
 	n.votedFor = votedFor
+	return nil
+}
+
+// appendLocked writes entries to disk, then to memory.
+func (n *Node) appendLocked(entries []LogEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if err := n.cfg.Log.Append(entries); err != nil {
+		return fmt.Errorf("raft: append log: %w", err)
+	}
+	n.log = append(n.log, entries...)
+	return nil
+}
+
+// truncateLocked deletes the entry at index and everything after it, on
+// disk first.
+func (n *Node) truncateLocked(index uint64) error {
+	if err := n.cfg.Log.TruncateFrom(index); err != nil {
+		return fmt.Errorf("raft: truncate log: %w", err)
+	}
+	// Clip capacity so a later append can't write into a backing array a
+	// reader may still hold.
+	n.log = n.log[:index:index]
 	return nil
 }
 

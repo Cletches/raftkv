@@ -15,6 +15,8 @@ const (
 	DefaultElectionTimeoutMax = 300 * time.Millisecond
 	DefaultHeartbeatInterval  = 50 * time.Millisecond
 	DefaultRPCTimeout         = 100 * time.Millisecond
+
+	DefaultMaxEntriesPerAppend = 256
 )
 
 // Config describes one node.
@@ -26,6 +28,16 @@ type Config struct {
 
 	Transport Transport
 	Stable    StableStore
+	Log       LogStore
+
+	// Apply receives each committed entry exactly once, in index order,
+	// from a single goroutine. No-op entries (empty Command) are delivered
+	// too, so callers waiting on an index always see it. Nil discards.
+	Apply func(LogEntry)
+
+	// MaxEntriesPerAppend caps the entries in one AppendEntries call.
+	// Zero means DefaultMaxEntriesPerAppend.
+	MaxEntriesPerAppend int
 
 	// Zero values fall back to the defaults above.
 	ElectionTimeoutMin time.Duration
@@ -48,8 +60,11 @@ func (c *Config) withDefaults() (Config, error) {
 	if !slices.Contains(out.Peers, out.ID) {
 		return out, fmt.Errorf("raft: peers must include this node's ID %q", out.ID)
 	}
-	if out.Transport == nil || out.Stable == nil {
-		return out, errors.New("raft: config needs a Transport and a StableStore")
+	if out.Transport == nil || out.Stable == nil || out.Log == nil {
+		return out, errors.New("raft: config needs a Transport, a StableStore, and a LogStore")
+	}
+	if out.MaxEntriesPerAppend == 0 {
+		out.MaxEntriesPerAppend = DefaultMaxEntriesPerAppend
 	}
 	if out.ElectionTimeoutMin == 0 {
 		out.ElectionTimeoutMin = DefaultElectionTimeoutMin

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-
-	"github.com/Cletches/raftkv/internal/storage"
 )
 
 // noTransport is for tests that call handlers directly and never start the
@@ -20,7 +18,7 @@ func (noTransport) AppendEntries(context.Context, string, *AppendEntriesArgs) (*
 	return nil, errUnreachable
 }
 
-type failingStore struct{ storage.MemStateStore }
+type failingStore struct{ memStable }
 
 var errDiskFull = errors.New("disk full")
 
@@ -33,6 +31,7 @@ func newTestNode(t *testing.T, stable StableStore) *Node {
 		Peers:     []string{"a", "b", "c", "d", "e"},
 		Transport: noTransport{},
 		Stable:    stable,
+		Log:       &memLog{},
 		Seed:      1,
 	})
 	if err != nil {
@@ -51,7 +50,7 @@ func mustVote(t *testing.T, n *Node, args RequestVoteArgs) *RequestVoteReply {
 }
 
 func TestVoteRejectsLowerTerm(t *testing.T) {
-	store := &storage.MemStateStore{}
+	store := &memStable{}
 	_ = store.SaveState(5, "")
 	n := newTestNode(t, store)
 
@@ -62,7 +61,7 @@ func TestVoteRejectsLowerTerm(t *testing.T) {
 }
 
 func TestVoteOncePerTerm(t *testing.T) {
-	store := &storage.MemStateStore{}
+	store := &memStable{}
 	n := newTestNode(t, store)
 
 	if r := mustVote(t, n, RequestVoteArgs{Term: 1, CandidateID: "b"}); !r.VoteGranted {
@@ -82,7 +81,7 @@ func TestVoteOncePerTerm(t *testing.T) {
 }
 
 func TestVoteIsPersistedBeforeReply(t *testing.T) {
-	store := &storage.MemStateStore{}
+	store := &memStable{}
 	n := newTestNode(t, store)
 
 	mustVote(t, n, RequestVoteArgs{Term: 3, CandidateID: "b"})
@@ -126,7 +125,7 @@ func TestVoteRequiresUpToDateLog(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			n := newTestNode(t, &storage.MemStateStore{})
+			n := newTestNode(t, &memStable{})
 			n.log = []LogEntry{{0, 0, nil}, {1, 1, nil}, {2, 2, nil}, {3, 2, nil}}
 
 			r := mustVote(t, n, RequestVoteArgs{Term: 5, CandidateID: "b", LastLogIndex: tc.lastIndex, LastLogTerm: tc.lastTerm})
@@ -142,7 +141,7 @@ func TestVoteRequiresUpToDateLog(t *testing.T) {
 }
 
 func TestHigherTermMakesLeaderStepDown(t *testing.T) {
-	n := newTestNode(t, &storage.MemStateStore{})
+	n := newTestNode(t, &memStable{})
 	n.currentTerm, n.state, n.leaderID = 2, Leader, "a"
 
 	mustVote(t, n, RequestVoteArgs{Term: 3, CandidateID: "b"})
@@ -154,7 +153,7 @@ func TestHigherTermMakesLeaderStepDown(t *testing.T) {
 
 func TestAppendEntriesRules(t *testing.T) {
 	t.Run("stale leader is rejected and ignored", func(t *testing.T) {
-		store := &storage.MemStateStore{}
+		store := &memStable{}
 		_ = store.SaveState(4, "")
 		n := newTestNode(t, store)
 
@@ -168,7 +167,7 @@ func TestAppendEntriesRules(t *testing.T) {
 	})
 
 	t.Run("candidate steps down for a leader of its term", func(t *testing.T) {
-		n := newTestNode(t, &storage.MemStateStore{})
+		n := newTestNode(t, &memStable{})
 		n.currentTerm, n.state, n.votedFor = 2, Candidate, "a"
 
 		r, err := n.HandleAppendEntries(&AppendEntriesArgs{Term: 2, LeaderID: "b"})
@@ -182,7 +181,7 @@ func TestAppendEntriesRules(t *testing.T) {
 	})
 
 	t.Run("missing prev entry fails the consistency check", func(t *testing.T) {
-		n := newTestNode(t, &storage.MemStateStore{})
+		n := newTestNode(t, &memStable{})
 
 		r, err := n.HandleAppendEntries(&AppendEntriesArgs{Term: 1, LeaderID: "b", PrevLogIndex: 5, PrevLogTerm: 1})
 		if err != nil || r.Success {
@@ -191,7 +190,7 @@ func TestAppendEntriesRules(t *testing.T) {
 	})
 
 	t.Run("prev entry with the wrong term fails the consistency check", func(t *testing.T) {
-		n := newTestNode(t, &storage.MemStateStore{})
+		n := newTestNode(t, &memStable{})
 		n.log = append(n.log, LogEntry{Index: 1, Term: 1})
 
 		r, err := n.HandleAppendEntries(&AppendEntriesArgs{Term: 2, LeaderID: "b", PrevLogIndex: 1, PrevLogTerm: 2})
@@ -202,7 +201,7 @@ func TestAppendEntriesRules(t *testing.T) {
 }
 
 func TestStoppedNodeRejectsRPCs(t *testing.T) {
-	n := newTestNode(t, &storage.MemStateStore{})
+	n := newTestNode(t, &memStable{})
 	n.Start()
 	n.Stop()
 
@@ -215,7 +214,7 @@ func TestStoppedNodeRejectsRPCs(t *testing.T) {
 }
 
 func TestConfigValidation(t *testing.T) {
-	base := Config{ID: "a", Peers: []string{"a", "b", "c"}, Transport: noTransport{}, Stable: &storage.MemStateStore{}}
+	base := Config{ID: "a", Peers: []string{"a", "b", "c"}, Transport: noTransport{}, Stable: &memStable{}, Log: &memLog{}}
 
 	bad := map[string]func(*Config){
 		"missing ID":         func(c *Config) { c.ID = "" },

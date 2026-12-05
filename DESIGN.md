@@ -136,12 +136,12 @@ The code must keep the five properties from Figure 3 of the Raft paper. The test
 An earlier attempt at this project had these bugs. Each gets a test before v1 ships:
 
 - [ ] Unacknowledged writes returned as success
-- [ ] Votes granted with no log check
-- [ ] No `prevLog` consistency check
-- [ ] No heartbeats
-- [ ] No fsync
+- [x] Votes granted with no log check
+- [x] No `prevLog` consistency check
+- [x] No heartbeats
+- [x] No fsync
 - [ ] Stale reads served from a follower or deposed leader
-- [ ] RPCs with no timeout
+- [x] RPCs with no timeout
 
 ## Testing plan
 
