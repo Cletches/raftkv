@@ -1,0 +1,44 @@
+# Five raftkv nodes on one Docker network. See scripts/demo.sh.
+x-node: &node
+  build: .
+  image: raftkv:dev
+  # A node that crashes comes back on its own, with its data volume, the
+  # way a real deployment would restart it. `docker compose stop` still
+  # keeps it down.
+  restart: on-failure
+
+services:
+  n1:
+    <<: *node
+    command: ["-id", "n1"]
+    volumes: ["n1-data:/data"]
+  n2:
+    <<: *node
+    command: ["-id", "n2"]
+    volumes: ["n2-data:/data"]
+  n3:
+    <<: *node
+    command: ["-id", "n3"]
+    volumes: ["n3-data:/data"]
+  n4:
+    <<: *node
+    command: ["-id", "n4"]
+    volumes: ["n4-data:/data"]
+  n5:
+    <<: *node
+    command: ["-id", "n5"]
+    volumes: ["n5-data:/data"]
+
+  # docker compose run --rm kvctl put city Accra
+  kvctl:
+    image: raftkv:dev
+    profiles: ["tools"]
+    entrypoint: ["kvctl", "-config", "/etc/raftkv/cluster.json"]
+    depends_on: [n1, n2, n3, n4, n5]
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:
+  n4-data:
+  n5-data:

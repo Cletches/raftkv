@@ -3,6 +3,7 @@ module github.com/Cletches/raftkv
 go 1.24
 
 require (
+	github.com/anishathalye/porcupine v1.3.1
 	google.golang.org/grpc v1.72.0
 	google.golang.org/protobuf v1.36.6
 )

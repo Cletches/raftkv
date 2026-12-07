@@ -17,6 +17,7 @@ type testCluster struct {
 	t     *testing.T
 	addrs map[string]string
 	dirs  map[string]string
+	wrap  func(id string, t raft.Transport) raft.Transport
 
 	mu    sync.Mutex
 	nodes map[string]*Node
@@ -24,7 +25,12 @@ type testCluster struct {
 
 func startCluster(t *testing.T, size int) *testCluster {
 	t.Helper()
-	c := &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}}
+	return startClusterWith(t, size, nil)
+}
+
+func startClusterWith(t *testing.T, size int, wrap func(string, raft.Transport) raft.Transport) *testCluster {
+	t.Helper()
+	c := &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}, wrap: wrap}
 	listeners := map[string]net.Listener{}
 	for i := range size {
 		id := fmt.Sprintf("n%d", i+1)
@@ -59,7 +65,7 @@ func (c *testCluster) ids() []string {
 
 func (c *testCluster) start(id string, lis net.Listener) {
 	c.t.Helper()
-	n, err := Start(Config{ID: id, Addrs: c.addrs, DataDir: c.dirs[id], Listener: lis})
+	n, err := Start(Config{ID: id, Addrs: c.addrs, DataDir: c.dirs[id], Listener: lis, WrapTransport: c.wrap})
 	if err != nil {
 		c.t.Fatalf("start %s: %v", id, err)
 	}

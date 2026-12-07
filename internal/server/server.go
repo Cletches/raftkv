@@ -27,6 +27,9 @@ type Config struct {
 	// it to grab a free port first.
 	Listener net.Listener
 	Logf     func(format string, args ...any)
+	// WrapTransport, if set, wraps the peer transport. Tests use it to
+	// inject network partitions.
+	WrapTransport func(id string, t raft.Transport) raft.Transport
 }
 
 // Node is a running raftkv node.
@@ -59,10 +62,14 @@ func Start(cfg Config) (*Node, error) {
 	}
 	kvs := kv.NewServer()
 	client := transport.NewClient(cfg.Addrs)
+	var peerTransport raft.Transport = client
+	if cfg.WrapTransport != nil {
+		peerTransport = cfg.WrapTransport(cfg.ID, client)
+	}
 	rn, err := raft.NewNode(raft.Config{
 		ID:        cfg.ID,
 		Peers:     peers,
-		Transport: client,
+		Transport: peerTransport,
 		Stable:    storage.NewFileStateStore(filepath.Join(cfg.DataDir, "raft.state")),
 		Log:       logStore,
 		Apply:     kvs.Apply,
