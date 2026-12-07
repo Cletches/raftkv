@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package kv.v1;
+
+option go_package = "github.com/Cletches/raftkv/gen/kv/v1;kvv1";
+
+// KV is the client-facing service. Every call goes through the Raft log, so
+// reads and writes are linearizable. Only the leader serves requests; other
+// nodes answer with not_leader and, when they know it, the leader's ID.
+service KV {
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+}
+
+// Every request carries the client's ID and a sequence number that goes up
+// by one per operation. A retried request reuses its sequence number, so the
+// state machine can return the first result instead of applying it twice.
+message RequestHeader {
+  string client_id = 1;
+  uint64 seq = 2;
+}
+
+message ResponseHeader {
+  bool not_leader = 1;
+  string leader_id = 2; // empty if unknown
+}
+
+message PutRequest {
+  RequestHeader header = 1;
+  string key = 2;
+  bytes value = 3;
+}
+
+message PutResponse {
+  ResponseHeader header = 1;
+}
+
+message GetRequest {
+  RequestHeader header = 1;
+  string key = 2;
+}
+
+message GetResponse {
+  ResponseHeader header = 1;
+  bool found = 2;
+  bytes value = 3;
+}
+
+message DeleteRequest {
+  RequestHeader header = 1;
+  string key = 2;
+}
+
+message DeleteResponse {
+  ResponseHeader header = 1;
+}
+
+// Command is what goes into a Raft log entry.
+message Command {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    OP_PUT = 1;
+    OP_GET = 2;
+    OP_DELETE = 3;
+  }
+  Op op = 1;
+  string key = 2;
+  bytes value = 3;
+  string client_id = 4;
+  uint64 seq = 5;
+}

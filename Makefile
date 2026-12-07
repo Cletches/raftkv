@@ -9,4 +9,4 @@ test:
 proto:
 	protoc --go_out=. --go_opt=module=github.com/Cletches/raftkv \
 		--go-grpc_out=. --go-grpc_opt=module=github.com/Cletches/raftkv \
-		proto/raft/v1/raft.proto
+		proto/raft/v1/raft.proto proto/kv/v1/kv.proto
