@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -144,7 +145,9 @@ func newCluster(t *testing.T, size int, seed int64) *cluster {
 		logs:      map[string]*memLog{},
 		applied:   map[string][]LogEntry{},
 		committed: map[uint64]LogEntry{},
-		seed:      seed,
+		// Node seeds count up from here. Spacing clusters 1000 apart keeps
+		// seed s and seed s+1 from sharing node timeouts.
+		seed:      seed * 1000,
 		nodes:     map[string]*Node{},
 		leaderOf:  map[uint64]string{},
 		stopWatch: make(chan struct{}),
@@ -203,20 +206,72 @@ func (c *cluster) node(id string) *Node {
 	return c.nodes[id]
 }
 
-// partition splits the cluster: nodes in side can talk to each other but
-// not to anyone else. heal puts everyone back in one group.
+// partition splits the cluster in two: nodes in side can talk to each other
+// but not to anyone else. heal puts everyone back in one group.
 func (c *cluster) partition(side ...string) {
+	c.t.Helper()
+	c.split(side, c.without(side...))
+}
+
+// split divides the cluster into any number of groups; nodes reach each
+// other only within their own group. Every node must be in exactly one
+// group, so a typo can't silently leave a node on a side of its own.
+func (c *cluster) split(groups ...[]string) {
+	c.t.Helper()
+	seen := map[string]bool{}
+	for _, g := range groups {
+		for _, id := range g {
+			if !slices.Contains(c.ids, id) {
+				c.t.Fatalf("split: unknown node %q", id)
+			}
+			if seen[id] {
+				c.t.Fatalf("split: node %s is in more than one group", id)
+			}
+			seen[id] = true
+		}
+	}
+	if len(seen) != len(c.ids) {
+		c.t.Fatalf("split: groups %v cover %d of %d nodes", groups, len(seen), len(c.ids))
+	}
 	c.net.mu.Lock()
 	defer c.net.mu.Unlock()
-	for _, id := range c.ids {
-		c.net.group[id] = 0
-	}
-	for _, id := range side {
-		c.net.group[id] = 1
+	for i, g := range groups {
+		for _, id := range g {
+			c.net.group[id] = i + 1
+		}
 	}
 }
 
-func (c *cluster) heal() { c.partition() }
+// heal removes every partition. Disconnected nodes stay disconnected.
+func (c *cluster) heal() {
+	c.net.mu.Lock()
+	defer c.net.mu.Unlock()
+	clear(c.net.group)
+}
+
+// without returns the cluster's IDs minus the given ones, in order.
+func (c *cluster) without(drop ...string) []string {
+	var out []string
+	for _, id := range c.ids {
+		if !slices.Contains(drop, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// currentLeader returns the node that leads the highest term right now, or
+// "" if no node is leader. It does not wait.
+func (c *cluster) currentLeader() string {
+	var leader string
+	var best uint64
+	for _, id := range c.ids {
+		if term, state, _ := c.node(id).Status(); state == Leader && term >= best {
+			leader, best = id, term
+		}
+	}
+	return leader
+}
 
 func (c *cluster) disconnect(id string) { c.net.setConnected(id, false) }
 func (c *cluster) connect(id string)    { c.net.setConnected(id, true) }
@@ -271,11 +326,20 @@ func (c *cluster) shutdown() {
 // in the newest term any of them has reached, and returns its ID.
 func (c *cluster) checkOneLeader() string {
 	c.t.Helper()
+	return c.checkOneLeaderIn(c.ids)
+}
+
+// checkOneLeaderIn is checkOneLeader limited to one group, such as the
+// majority side of a partition. Nodes outside the group are ignored, which
+// matters because a cut-off minority keeps raising its term and would
+// otherwise hold the newest term with no leader in it.
+func (c *cluster) checkOneLeaderIn(group []string) string {
+	c.t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		var maxTerm uint64
 		leaders := map[uint64][]string{}
-		for _, id := range c.ids {
+		for _, id := range group {
 			if !c.isConnected(id) {
 				continue
 			}
@@ -295,7 +359,7 @@ func (c *cluster) checkOneLeader() string {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	c.t.Fatalf("no single leader elected within 3s")
+	c.t.Fatalf("no single leader elected among %v within 3s", group)
 	return ""
 }
 

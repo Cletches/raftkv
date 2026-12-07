@@ -60,8 +60,32 @@ func (c *Config) withDefaults() (Config, error) {
 	if !slices.Contains(out.Peers, out.ID) {
 		return out, fmt.Errorf("raft: peers must include this node's ID %q", out.ID)
 	}
+	// A repeated or empty peer ID would make the majority count wrong.
+	seen := make(map[string]bool, len(out.Peers))
+	for _, p := range out.Peers {
+		if p == "" {
+			return out, errors.New("raft: peer IDs must not be empty")
+		}
+		if seen[p] {
+			return out, fmt.Errorf("raft: peer %q is listed more than once", p)
+		}
+		seen[p] = true
+	}
 	if out.Transport == nil || out.Stable == nil || out.Log == nil {
 		return out, errors.New("raft: config needs a Transport, a StableStore, and a LogStore")
+	}
+	for name, d := range map[string]time.Duration{
+		"ElectionTimeoutMin": out.ElectionTimeoutMin,
+		"ElectionTimeoutMax": out.ElectionTimeoutMax,
+		"HeartbeatInterval":  out.HeartbeatInterval,
+		"RPCTimeout":         out.RPCTimeout,
+	} {
+		if d < 0 {
+			return out, fmt.Errorf("raft: %s must not be negative, got %v", name, d)
+		}
+	}
+	if out.MaxEntriesPerAppend < 0 {
+		return out, fmt.Errorf("raft: MaxEntriesPerAppend must not be negative, got %d", out.MaxEntriesPerAppend)
 	}
 	if out.MaxEntriesPerAppend == 0 {
 		out.MaxEntriesPerAppend = DefaultMaxEntriesPerAppend
@@ -83,6 +107,11 @@ func (c *Config) withDefaults() (Config, error) {
 	}
 	if out.HeartbeatInterval >= out.ElectionTimeoutMin {
 		return out, errors.New("raft: HeartbeatInterval must be shorter than ElectionTimeoutMin")
+	}
+	// One hung peer must not hold up a round for longer than a follower
+	// waits before starting an election (see DESIGN.md, Timing).
+	if out.RPCTimeout >= out.ElectionTimeoutMin {
+		return out, errors.New("raft: RPCTimeout must be shorter than ElectionTimeoutMin")
 	}
 	if out.Seed == 0 {
 		out.Seed = time.Now().UnixNano()
