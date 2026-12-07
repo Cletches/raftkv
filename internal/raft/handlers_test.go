@@ -3,7 +3,9 @@ package raft
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // noTransport is for tests that call handlers directly and never start the
@@ -213,14 +215,93 @@ func TestStoppedNodeRejectsRPCs(t *testing.T) {
 	}
 }
 
+// hangingTransport never finishes a call on its own: each one blocks until
+// its context ends. It counts the calls still in flight. With grantVotes
+// set, RequestVote answers at once with a granted vote, so the node becomes
+// leader and its AppendEntries calls are the ones that hang.
+type hangingTransport struct {
+	grantVotes bool
+	inflight   atomic.Int32
+}
+
+func (h *hangingTransport) hang(ctx context.Context) error {
+	h.inflight.Add(1)
+	defer h.inflight.Add(-1)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (h *hangingTransport) RequestVote(ctx context.Context, _ string, args *RequestVoteArgs) (*RequestVoteReply, error) {
+	if h.grantVotes {
+		return &RequestVoteReply{Term: args.Term, VoteGranted: true}, nil
+	}
+	return nil, h.hang(ctx)
+}
+
+func (h *hangingTransport) AppendEntries(ctx context.Context, _ string, _ *AppendEntriesArgs) (*AppendEntriesReply, error) {
+	return nil, h.hang(ctx)
+}
+
+// Stop must cancel in-flight RPCs and wait for their goroutines, so nothing
+// the node started is still running (or using the transport) after it
+// returns. Both kinds of RPC goroutine are covered: vote requests from a
+// candidate, and AppendEntries from a leader.
+func TestStopWaitsForInFlightRPCs(t *testing.T) {
+	for name, grantVotes := range map[string]bool{
+		"RequestVote in flight":   false,
+		"AppendEntries in flight": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := &hangingTransport{grantVotes: grantVotes}
+			n, err := NewNode(Config{
+				ID:        "a",
+				Peers:     []string{"a", "b", "c"},
+				Transport: tr,
+				Stable:    &memStable{},
+				Log:       &memLog{},
+				Seed:      1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.Start()
+
+			// The first election timeout fires within 300 ms.
+			waitFor(t, time.Second, func() bool { return tr.inflight.Load() > 0 }, "an RPC to be in flight")
+			if grantVotes {
+				if _, state, _ := n.Status(); state != Leader {
+					t.Fatalf("node is %s, want leader so its AppendEntries calls are in flight", state)
+				}
+			}
+
+			start := time.Now()
+			n.Stop()
+			if got := tr.inflight.Load(); got != 0 {
+				t.Fatalf("%d RPCs still in flight after Stop returned", got)
+			}
+			// Cancellation, not the 100 ms RPC timeout, should end the calls.
+			if elapsed := time.Since(start); elapsed >= DefaultRPCTimeout {
+				t.Fatalf("Stop took %v, want it to cancel RPCs rather than wait out the %v timeout", elapsed, DefaultRPCTimeout)
+			}
+		})
+	}
+}
+
 func TestConfigValidation(t *testing.T) {
 	base := Config{ID: "a", Peers: []string{"a", "b", "c"}, Transport: noTransport{}, Stable: &memStable{}, Log: &memLog{}}
 
 	bad := map[string]func(*Config){
-		"missing ID":         func(c *Config) { c.ID = "" },
-		"self not in peers":  func(c *Config) { c.Peers = []string{"b", "c"} },
-		"no transport":       func(c *Config) { c.Transport = nil },
-		"heartbeat too slow": func(c *Config) { c.HeartbeatInterval = DefaultElectionTimeoutMin },
+		"missing ID":            func(c *Config) { c.ID = "" },
+		"self not in peers":     func(c *Config) { c.Peers = []string{"b", "c"} },
+		"no transport":          func(c *Config) { c.Transport = nil },
+		"no stable store":       func(c *Config) { c.Stable = nil },
+		"no log store":          func(c *Config) { c.Log = nil },
+		"duplicate peer":        func(c *Config) { c.Peers = []string{"a", "b", "b"} },
+		"empty peer":            func(c *Config) { c.Peers = []string{"a", "b", ""} },
+		"negative timeout":      func(c *Config) { c.ElectionTimeoutMin = -time.Millisecond },
+		"negative append batch": func(c *Config) { c.MaxEntriesPerAppend = -1 },
+		"rpc timeout too slow":  func(c *Config) { c.RPCTimeout = DefaultElectionTimeoutMin },
+		"heartbeat too slow":    func(c *Config) { c.HeartbeatInterval = DefaultElectionTimeoutMin },
 		"timeout range flipped": func(c *Config) {
 			c.ElectionTimeoutMax = c.ElectionTimeoutMin
 			c.ElectionTimeoutMin = DefaultElectionTimeoutMax

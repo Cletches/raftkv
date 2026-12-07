@@ -48,7 +48,15 @@ type Node struct {
 	applyCh chan struct{} // wakes the apply loop; buffered, size 1
 	stopped bool
 	stopCh  chan struct{}
-	wg      sync.WaitGroup
+	// ctx is cancelled by Stop. Every outgoing RPC derives its context from
+	// it, so Stop cuts in-flight calls short instead of waiting out the
+	// RPC timeout.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// wg counts the two loops and every RPC goroutine. Add is only called
+	// under mu while the node is running, and Stop sets stopped under mu
+	// before it waits, so no Add can race with the Wait.
+	wg sync.WaitGroup
 }
 
 // NewNode builds a node from its config and loads its durable state. It
@@ -86,6 +94,7 @@ func NewNode(cfg Config) (*Node, error) {
 		applyCh:     make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
 	}
+	n.ctx, n.cancel = context.WithCancel(context.Background())
 	for _, p := range c.Peers {
 		if p != c.ID {
 			n.peers = append(n.peers, p)
@@ -107,9 +116,10 @@ func (n *Node) Start() {
 	go n.applyLoop()
 }
 
-// Stop halts the node and waits for its loops to exit. After Stop the RPC
-// handlers return ErrStopped and Propose refuses. Stop is safe to call more
-// than once.
+// Stop halts the node. It cancels every outgoing RPC and waits for both
+// loops and all RPC goroutines to exit, so nothing the node started is
+// still running when Stop returns. After Stop the RPC handlers return
+// ErrStopped and Propose refuses. Stop is safe to call more than once.
 func (n *Node) Stop() {
 	n.mu.Lock()
 	if n.stopped {
@@ -118,6 +128,7 @@ func (n *Node) Stop() {
 	}
 	n.stopped = true
 	close(n.stopCh)
+	n.cancel()
 	n.mu.Unlock()
 	n.wg.Wait()
 }
@@ -225,12 +236,14 @@ func (n *Node) startElectionLocked() {
 		return
 	}
 	for _, peer := range n.peers {
+		n.wg.Add(1)
 		go n.requestVote(peer, args, &votes)
 	}
 }
 
 func (n *Node) requestVote(peer string, args *RequestVoteArgs, votes *int) {
-	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.RPCTimeout)
+	defer n.wg.Done()
+	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 	defer cancel()
 	reply, err := n.cfg.Transport.RequestVote(ctx, peer, args)
 	if err != nil {
@@ -323,11 +336,13 @@ func (n *Node) replicateLocked(peer string) {
 		Entries:      append([]LogEntry(nil), n.log[next:end]...),
 		LeaderCommit: n.commitIndex,
 	}
+	n.wg.Add(1)
 	go n.sendAppend(peer, args)
 }
 
 func (n *Node) sendAppend(peer string, args *AppendEntriesArgs) {
-	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.RPCTimeout)
+	defer n.wg.Done()
+	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 	defer cancel()
 	reply, err := n.cfg.Transport.AppendEntries(ctx, peer, args)
 	if err != nil {

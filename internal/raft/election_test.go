@@ -1,7 +1,11 @@
 package raft
 
 import (
+	"fmt"
 	"math/rand"
+	"os"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -111,25 +115,163 @@ func TestRestartKeepsTermAndRejoins(t *testing.T) {
 	c.checkOneLeader()
 }
 
-// Election Safety under message loss, delay, and repeated partitions. The
-// cluster's watcher fails the test if two nodes ever lead the same term.
+// The leader ends up on the minority side of a two-sided partition. The
+// majority side elects a new leader in a higher term; the minority side
+// cannot. After the partition heals, the old leader learns the newer term
+// and the whole cluster agrees on one leader again.
+func TestLeaderInMinorityPartition(t *testing.T) {
+	c := newCluster(t, 5, 6)
+
+	old := c.checkOneLeader()
+	oldTerm := c.term(old)
+	rest := c.without(old)
+	minority := []string{old, rest[0]}
+	majority := rest[1:]
+	c.split(minority, majority)
+
+	next := c.checkOneLeaderIn(majority)
+	nextTerm := c.term(next)
+	if nextTerm <= oldTerm {
+		t.Fatalf("majority leader %s has term %d, want > %d", next, nextTerm, oldTerm)
+	}
+	// Without check-quorum the old leader may still believe it leads its
+	// old term, which is safe. What must not happen is a minority node
+	// leading a term at or above the majority's.
+	for _, id := range minority {
+		if term, state, _ := c.node(id).Status(); state == Leader && term >= nextTerm {
+			t.Fatalf("minority node %s leads term %d, majority leads term %d", id, term, nextTerm)
+		}
+	}
+
+	c.heal()
+	c.checkOneLeader()
+	waitFor(t, time.Second, func() bool { return c.term(old) > oldTerm },
+		"old leader %s to move past term %d after the partition heals", old, oldTerm)
+}
+
+// A three-way split leaves no side with a majority, so no new leader can be
+// elected anywhere. The old leader, alone on its side, may still believe it
+// leads its old term, but no node may lead any other term.
+func TestNoLeaderWhenNoSideHasMajority(t *testing.T) {
+	c := newCluster(t, 5, 7)
+
+	old := c.checkOneLeader()
+	oldTerm := c.term(old)
+	rest := c.without(old)
+	c.split([]string{old}, rest[:2], rest[2:])
+
+	// Several election timeouts pass while the four followers keep trying.
+	time.Sleep(4 * DefaultElectionTimeoutMax)
+	// Cut off from the leader's heartbeats, every follower must have timed
+	// out and moved past the old term. Without this check the test would
+	// also pass if the split did nothing and the old leader just kept
+	// leading.
+	for _, id := range rest {
+		if got := c.term(id); got <= oldTerm {
+			t.Fatalf("follower %s is still in term %d; the split did not cut it off from leader %s", id, got, old)
+		}
+	}
+	for _, id := range c.ids {
+		term, state, _ := c.node(id).Status()
+		if state == Leader && (id != old || term != oldTerm) {
+			t.Fatalf("node %s leads term %d with no majority on its side", id, term)
+		}
+	}
+
+	c.heal()
+	c.checkOneLeader()
+}
+
+// chaosSeedsEnv sets how many seeds TestElectionSafetyUnderChaos runs.
+// An environment variable rather than a flag, so `go test ./...` still
+// works: a custom flag would be rejected by packages that don't define it.
+const chaosSeedsEnv = "RAFT_CHAOS_SEEDS"
+
+const (
+	defaultChaosSeeds = 8
+	chaosRounds       = 20
+)
+
+// Election Safety under message loss, delay, unplugged nodes, and two- and
+// three-sided partitions, once per seed. The cluster's watcher fails a run
+// if two nodes ever lead the same term, or if two nodes apply different
+// entries at one index (each new leader's no-op is replicated and applied).
+//
+// Each seed is a subtest, so a failure names its seed and can be rerun on
+// its own. The seed fixes the sequence of faults and the nodes' timeouts,
+// but not goroutine scheduling, so a rerun is likely, not certain, to hit
+// the same interleaving.
+//
+//	RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/
+//	go test -race -run 'TestElectionSafetyUnderChaos/seed=17$' ./internal/raft/
 func TestElectionSafetyUnderChaos(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
-	c := newCluster(t, 5, 5)
-	c.net.setUnreliable(0.1, 20*time.Millisecond)
-	rng := rand.New(rand.NewSource(5))
+	seeds := defaultChaosSeeds
+	if v := os.Getenv(chaosSeedsEnv); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			t.Fatalf("%s=%q, want a positive integer", chaosSeedsEnv, v)
+		}
+		seeds = n
+	}
+	for seed := int64(1); seed <= int64(seeds); seed++ {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
+			runElectionChaos(t, seed)
+		})
+	}
+}
 
-	for range 20 {
-		// Cut off up to two nodes, which always leaves a majority.
-		var cut []string
-		for _, i := range rng.Perm(len(c.ids))[:rng.Intn(3)] {
-			cut = append(cut, c.ids[i])
-			c.disconnect(c.ids[i])
+func runElectionChaos(t *testing.T, seed int64) {
+	// Registered before the cluster, so it runs after the cluster's own
+	// cleanup has reported any safety violation.
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("rerun this seed with: go test -race -run 'TestElectionSafetyUnderChaos/seed=%d$' ./internal/raft/", seed)
+		}
+	})
+
+	c := newCluster(t, 5, seed)
+	c.net.setUnreliable(0.1, 20*time.Millisecond)
+	// A different stream from the network's own rng, which also starts
+	// from seed.
+	rng := rand.New(rand.NewSource(seed ^ 0x5eed))
+
+	shuffled := func() []string {
+		ids := slices.Clone(c.ids)
+		rng.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
+		return ids
+	}
+
+	for range chaosRounds {
+		switch rng.Intn(4) {
+		case 0:
+			// A calm round, so elections can finish between faults.
+		case 1:
+			// Unplug one or two nodes, which always leaves a majority.
+			for _, id := range shuffled()[:1+rng.Intn(2)] {
+				c.disconnect(id)
+			}
+		case 2:
+			// Two sides, minority and majority. Half the time, put the
+			// current leader in the minority to force a new election.
+			ids := shuffled()
+			if leader := c.currentLeader(); leader != "" && rng.Intn(2) == 0 {
+				i := slices.Index(ids, leader)
+				ids[0], ids[i] = ids[i], ids[0]
+			}
+			k := 1 + rng.Intn(2)
+			c.split(ids[:k], ids[k:])
+		case 3:
+			// Three sides of 2, 2 and 1: no side has a majority.
+			ids := shuffled()
+			c.split(ids[:2], ids[2:4], ids[4:])
 		}
 		time.Sleep(time.Duration(100+rng.Intn(300)) * time.Millisecond)
-		for _, id := range cut {
+		c.heal()
+		for _, id := range c.ids {
 			c.connect(id)
 		}
 	}
