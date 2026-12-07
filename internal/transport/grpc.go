@@ -8,8 +8,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
@@ -59,20 +61,62 @@ func (s *Server) AppendEntries(_ context.Context, req *raftv1.AppendEntriesReque
 	return &raftv1.AppendEntriesResponse{Term: reply.Term, Success: reply.Success}, nil
 }
 
+// reconnectParams keeps gRPC's reconnect backoff under the 150 ms minimum
+// election timeout. With gRPC's default (up to 120 s), a leader keeps
+// failing to reach a restarted peer long after it is back; the peer hears
+// no heartbeats, starts an election, and forces a needless leader change.
+var reconnectParams = grpc.ConnectParams{
+	Backoff: backoff.Config{
+		BaseDelay:  20 * time.Millisecond,
+		Multiplier: 1.6,
+		Jitter:     0.2,
+		MaxDelay:   100 * time.Millisecond,
+	},
+	MinConnectTimeout: 100 * time.Millisecond,
+}
+
 // Client sends Raft RPCs to peers. It opens one connection per peer on
 // first use and reuses it. The caller's context sets each RPC's deadline.
 type Client struct {
 	addrs map[string]string // peer ID -> host:port
 
-	mu    sync.Mutex
-	conns map[string]*grpc.ClientConn
+	mu       sync.Mutex
+	conns    map[string]*grpc.ClientConn
+	failures map[string]int // consecutive failed RPCs per peer
+}
+
+// redialAfter is how many RPCs in a row may fail before the connection to
+// a peer is thrown away and dialed fresh. A peer whose host vanished
+// without closing its sockets (a killed container, a pulled cable) leaves
+// a connection gRPC still believes is open; every RPC on it times out
+// until keepalive notices, which is far longer than an election timeout.
+// At 50 ms heartbeats, three failures is about 150-250 ms.
+const redialAfter = 3
+
+// record notes the outcome of one RPC to peer.
+func (c *Client) record(peer string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		delete(c.failures, peer)
+		return
+	}
+	c.failures[peer]++
+	if c.failures[peer] < redialAfter {
+		return
+	}
+	delete(c.failures, peer)
+	if conn, ok := c.conns[peer]; ok {
+		conn.Close()
+		delete(c.conns, peer)
+	}
 }
 
 var _ raft.Transport = (*Client)(nil)
 
 // NewClient returns a client for the given peers.
 func NewClient(addrs map[string]string) *Client {
-	return &Client{addrs: addrs, conns: map[string]*grpc.ClientConn{}}
+	return &Client{addrs: addrs, conns: map[string]*grpc.ClientConn{}, failures: map[string]int{}}
 }
 
 func (c *Client) stub(peer string) (raftv1.RaftClient, error) {
@@ -86,7 +130,9 @@ func (c *Client) stub(peer string) (raftv1.RaftClient, error) {
 		return nil, fmt.Errorf("transport: unknown peer %q", peer)
 	}
 	// v1 runs without TLS (see DESIGN.md, out of scope).
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(reconnectParams))
 	if err != nil {
 		return nil, fmt.Errorf("transport: dial %s: %w", peer, err)
 	}
@@ -106,6 +152,7 @@ func (c *Client) RequestVote(ctx context.Context, peer string, args *raft.Reques
 		LastLogIndex: args.LastLogIndex,
 		LastLogTerm:  args.LastLogTerm,
 	})
+	c.record(peer, err)
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +166,7 @@ func (c *Client) AppendEntries(ctx context.Context, peer string, args *raft.Appe
 		return nil, err
 	}
 	resp, err := stub.AppendEntries(ctx, appendArgsToProto(args))
+	c.record(peer, err)
 	if err != nil {
 		return nil, err
 	}

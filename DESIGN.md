@@ -140,7 +140,7 @@ An earlier attempt at this project had these bugs. Each gets a test before v1 sh
 - [x] No `prevLog` consistency check
 - [x] No heartbeats
 - [x] No fsync
-- [ ] Stale reads served from a follower or deposed leader
+- [x] Stale reads served from a follower or deposed leader
 - [x] RPCs with no timeout
 
 ## Testing plan
