@@ -26,22 +26,7 @@ With Docker running:
 
 The script starts 5 nodes, writes a key, kills the leader, keeps reading and writing with the 4 that are left, then brings the old leader back as a follower:
 
-```
-==> Writing city=Accra
-OK
-Accra
-
-==> Killing the leader (n5)
-New leader is n2 (term 3)
-
-==> Reading and writing with 4 of 5 nodes
-Accra
-OK
-Kumasi
-
-==> Bringing n5 back; it rejoins as a follower
-Leader is still n2 (term 3): n5 rejoined without forcing an election.
-```
+![Output of scripts/demo.sh: n5 is elected leader and city=Accra is written. n5 is killed and n4 becomes leader in term 2. Reads and writes keep working with 4 nodes, and n5 rejoins without forcing an election.](docs/images/demo-docker.png)
 
 The cluster keeps running afterwards, so you can try it yourself:
 
@@ -146,7 +131,9 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 - **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so serving reads from a node's local map would fail the check.
 - **Storage.** Round trips and corruption detection for the state file and the log, and recovery from a torn write at the end of the log.
 
-CI runs `gofmt`, `go vet` and `go test -race -count=3 ./...` on every push and pull request.
+CI runs `gofmt`, `go vet` and `go test -race -count=3 ./...` on every push and pull request:
+
+![A passing GitHub Actions run: the gofmt, vet and test steps all succeed, with the race-enabled test step taking 1m 39s.](docs/images/ci-run.png)
 
 ```sh
 make test    # go vet + go test -race
