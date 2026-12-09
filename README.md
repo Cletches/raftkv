@@ -133,7 +133,7 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 
 CI runs `gofmt`, `go vet` and `go test -race -count=3 ./...` on every push and pull request:
 
-![A passing GitHub Actions run: the gofmt, vet and test steps all succeed, with the race-enabled test step taking 1m 39s.](docs/images/ci-run.png)
+![A passing GitHub Actions run: the gofmt, vet and test steps all succeed, with the race-enabled test step taking 2m 21s.](docs/images/ci-run.png)
 
 ```sh
 make test    # go vet + go test -race
