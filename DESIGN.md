@@ -1,6 +1,6 @@
 # raftkv v1 design
 
-Status: approved 2026-12-03.
+Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09.
 
 ## Goals and non-goals
 
