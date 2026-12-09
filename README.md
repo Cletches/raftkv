@@ -11,7 +11,7 @@ A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are
 ## What v1 guarantees
 
 - **No lost writes.** A write is acknowledged only after a majority of nodes have it on disk (fsynced), so it survives any 2 nodes crashing.
-- **No stale reads.** Reads go through the Raft log like writes, so a deposed leader can't answer from old data.
+- **No stale reads, without logging them.** Before answering a read, the leader confirms with a majority that it still leads (ReadIndex). A deposed or cut-off leader can't, so it never answers from old data. Reads write nothing to disk.
 - **Exactly-once retries.** The client tags each operation with a client ID and sequence number. A request retried after a timeout is applied once, not twice.
 - **Crash recovery.** Term, vote and log are written to disk before a node answers any RPC that depends on them. A restarted node rebuilds its state from its log. Log records carry a CRC32, and a torn write at the end is detected and dropped.
 - **Automatic failover.** When the leader dies, the others elect a new one, usually within a few hundred milliseconds. The client finds the new leader on its own.
@@ -115,9 +115,11 @@ Each node serves both the Raft peer RPCs and the client API over gRPC on its one
 ```
 
 1. The client sends the operation to a node. A follower answers "not leader" with a hint, and the client retries at the leader.
-2. The leader appends the operation to its log on disk and replicates it to the followers.
+2. For a `Put` or `Delete`, the leader appends the operation to its log on disk and replicates it to the followers.
 3. Once a majority has the entry on disk, and it is from the leader's current term (the Figure 8 rule in the Raft paper), it is committed.
 4. Every node applies committed entries in order to its in-memory map. The leader answers the client once the entry is applied.
+
+A `Get` skips the log. The leader records its commit index, confirms with one round of heartbeats that a majority still accepts it as leader, waits until it has applied through that index, then reads its map. That takes about 0.2 ms on loopback, against about 10 ms for a write, which waits for two fsyncs.
 
 [DESIGN.md](DESIGN.md) has the full rules, the timing choices (150–300 ms election timeout, 50 ms heartbeats, 100 ms RPC timeout), and the invariants the tests check.
 
@@ -128,7 +130,7 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 - **Simulated network.** `internal/raft` runs whole clusters in one process over a fake network that drops, delays and partitions messages. A watcher fails the test the moment two nodes lead the same term (Election Safety), or two nodes apply different entries at the same index (State Machine Safety).
 - **Scenarios:** a leader crash during writes, followers catching up after a disconnect, minority and majority partitions, a three-way split with no majority, a cut-off old leader whose uncommitted entries must be discarded, single-node and whole-cluster restarts from disk, no acknowledgement without a majority, and the Figure 8 commit case.
 - **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. `TestReplicationUnderChaos` does the same while writes are in flight.
-- **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so serving reads from a node's local map would fail the check.
+- **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose).
 - **Storage.** Round trips and corruption detection for the state file and the log, and recovery from a torn write at the end of the log.
 
 CI runs `gofmt`, `go vet` and `go test -race -count=3 ./...` on every push and pull request:
@@ -145,8 +147,8 @@ v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
 
 - **No snapshots or log compaction.** The log grows without limit, and a restart replays all of it.
 - **Fixed membership.** The node list comes from the cluster file at startup. Adding or removing nodes means restarting the cluster.
-- **Reads cost a log round trip.** ReadIndex reads, which avoid it, are planned.
-- **No PreVote or check-quorum.** A node that rejoins after a partition can force a needless election. A leader cut off with a minority keeps believing it leads until it hears a higher term. Neither affects safety: that leader's writes never commit, and its reads go through the log.
+- **Only the leader serves reads.** Followers redirect. Each read costs the leader one heartbeat round; there are no lease-based reads, which would trade that round for clock assumptions.
+- **No PreVote or check-quorum.** A node that rejoins after a partition can force a needless election. A leader cut off with a minority keeps believing it leads until it hears a higher term. Neither affects safety: that leader's writes never commit, and it can't confirm reads.
 - **No TLS or authentication**, and no sharding.
 
 ## Layout

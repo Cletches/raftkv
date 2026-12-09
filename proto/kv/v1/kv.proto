@@ -4,9 +4,9 @@ package kv.v1;
 
 option go_package = "github.com/Cletches/raftkv/gen/kv/v1;kvv1";
 
-// KV is the client-facing service. Every call goes through the Raft log, so
-// reads and writes are linearizable. Only the leader serves requests; other
-// nodes answer with not_leader and, when they know it, the leader's ID.
+// KV is the client-facing service. Writes go through the Raft log; reads
+// use ReadIndex, so both are linearizable. Only the leader serves requests;
+// other nodes answer with not_leader and, when they know it, the leader's ID.
 service KV {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);

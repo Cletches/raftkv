@@ -54,6 +54,9 @@ func (s *StateMachine) Apply(cmd *kvv1.Command) Result {
 	case kvv1.Command_OP_DELETE:
 		delete(s.data, cmd.GetKey())
 	case kvv1.Command_OP_GET:
+		// The server no longer logs reads (it uses ReadIndex), but logs
+		// written by v1.0.0 contain them, and replaying a log must give
+		// the same result on every node.
 		v, ok := s.data[cmd.GetKey()]
 		r = Result{Found: ok, Value: v}
 	}
@@ -62,6 +65,14 @@ func (s *StateMachine) Apply(cmd *kvv1.Command) Result {
 		s.sessions[cmd.GetClientId()] = session{seq: cmd.GetSeq(), result: r}
 	}
 	return r
+}
+
+// Get reads key without changing anything, including the dedupe table.
+// Reads don't need dedupe: serving one twice returns current data both
+// times, and neither changes state.
+func (s *StateMachine) Get(key string) Result {
+	v, ok := s.data[key]
+	return Result{Found: ok, Value: v}
 }
 
 // Len reports how many keys are stored.

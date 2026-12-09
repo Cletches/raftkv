@@ -20,7 +20,7 @@ v1 is a 5-node Raft cluster in Go that elects a leader, replicates a log to ever
 
 - Snapshots and log compaction (the log grows without bound)
 - Cluster membership changes (the peer list is fixed at startup)
-- ReadIndex reads (planned for phase 2) and lease-based reads
+- Lease-based reads (ReadIndex reads were added after v1.0.0; see Reads)
 - Multi-Raft, sharding, auth, TLS
 
 ## Architecture
@@ -108,7 +108,7 @@ The leader is the only node that accepts writes. An entry is committed once a ma
 
 ## KV store and client API
 
-Every operation, reads included, goes through the Raft log in v1. That makes reads linearizable with no extra protocol, at the cost of one log round trip per read. Phase 2 replaces this with ReadIndex.
+Writes go through the Raft log. Reads use ReadIndex (see Reads below), which keeps them linearizable without writing to the log. In v1.0.0 reads went through the log too, at the cost of one log round trip, and two fsyncs, per read.
 
 | Operation | Arguments | Returns |
 | --- | --- | --- |
@@ -117,9 +117,25 @@ Every operation, reads included, goes through the Raft log in v1. That makes rea
 | `Delete` | key, clientId, seq | ok, or not-leader |
 
 - **Leader discovery:** a client tries any node. A follower answers "not leader" with the leader's id when it knows it. The client retries there, or another node after a timeout.
-- **Exactly-once writes:** the state machine keeps the last `seq` and result per `clientId`. A retried request with a `seq` it has already applied returns the stored result instead of applying twice.
+- **Exactly-once writes:** the state machine keeps the last `seq` and result per `clientId`. A retried request with a `seq` it has already applied returns the stored result instead of applying twice. Reads don't need this: answering one twice changes nothing.
 - **Waiting:** the leader appends the command, then waits for that index to be applied. If leadership is lost first, it returns "not leader" rather than a guess.
-- **Never:** return success for a write that isn't committed, or serve a `Get` from a node's local map without going through the log.
+- **Never:** return success for a write that isn't committed, or serve a `Get` from a node's local map before ReadIndex has confirmed it.
+
+### Reads
+
+A leader's local map can be stale: a leader cut off from the others still believes it leads (there is no check-quorum), while the majority elects a new leader and commits newer writes. Serving reads straight from the map would return old data. ReadIndex (Raft thesis, section 6.4) rules that out without logging the read:
+
+1. **Only the leader answers.** A follower returns "not leader" with a hint.
+2. **Wait for a commit in the current term.** A new leader's `commitIndex` may not cover everything earlier leaders committed until an entry of its own term commits. The no-op it appends on election does that within one round trip.
+3. **Record the read index:** the leader's `commitIndex` now.
+4. **Confirm leadership.** Every AppendEntries carries a read sequence number; a read registered at number `s` is confirmed once a majority, counting the leader, has answered an AppendEntries numbered `s` or later in the current term. Any answer in the term counts, even a log mismatch, because the peer has accepted this leader. A new read sends a round right away, and reads that arrive together share it.
+5. **Wait until applied** through the read index, then read the local map.
+
+If the leader steps down first, waiting reads fail with "not leader". A leader cut off from a majority never confirms, so the read times out (after 1 s, the apply timeout) and the client tries another node.
+
+Cost: one round of heartbeats and no disk writes. On loopback with 5 nodes a `Get` dropped from about 10 ms (two fsyncs, as for a `Put`) to about 0.2 ms.
+
+Lease-based reads would skip even the heartbeat round by trusting clock bounds. They are out of scope: ReadIndex is safe with no assumptions about clocks.
 
 ## Safety invariants and bugs to avoid
 
@@ -178,7 +194,7 @@ Decided 2026-12-03:
 | Transport | gRPC, with the RPCs in one proto file |
 | Log storage | Hand-written append-only file with CRC32 records |
 | Cluster size | Fixed at 5 nodes, which tolerates 2 failures |
-| Reads | Through the log in v1; ReadIndex in phase 2 |
+| Reads | Through the log in v1.0.0; ReadIndex since (see Reads) |
 | Demo | `docker compose` with 5 nodes and a kill-the-leader script |
 | Old code | Start fully clean, reuse nothing |
 | Module path | `github.com/Cletches/raftkv` |

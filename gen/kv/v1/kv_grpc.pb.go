@@ -28,9 +28,9 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// KV is the client-facing service. Every call goes through the Raft log, so
-// reads and writes are linearizable. Only the leader serves requests; other
-// nodes answer with not_leader and, when they know it, the leader's ID.
+// KV is the client-facing service. Writes go through the Raft log; reads
+// use ReadIndex, so both are linearizable. Only the leader serves requests;
+// other nodes answer with not_leader and, when they know it, the leader's ID.
 type KVClient interface {
 	Put(ctx context.Context, in *PutRequest, opts ...grpc.CallOption) (*PutResponse, error)
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetResponse, error)
@@ -79,9 +79,9 @@ func (c *kVClient) Delete(ctx context.Context, in *DeleteRequest, opts ...grpc.C
 // All implementations must embed UnimplementedKVServer
 // for forward compatibility.
 //
-// KV is the client-facing service. Every call goes through the Raft log, so
-// reads and writes are linearizable. Only the leader serves requests; other
-// nodes answer with not_leader and, when they know it, the leader's ID.
+// KV is the client-facing service. Writes go through the Raft log; reads
+// use ReadIndex, so both are linearizable. Only the leader serves requests;
+// other nodes answer with not_leader and, when they know it, the leader's ID.
 type KVServer interface {
 	Put(context.Context, *PutRequest) (*PutResponse, error)
 	Get(context.Context, *GetRequest) (*GetResponse, error)

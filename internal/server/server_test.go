@@ -14,7 +14,7 @@ import (
 )
 
 type testCluster struct {
-	t     *testing.T
+	t     testing.TB
 	addrs map[string]string
 	dirs  map[string]string
 	wrap  func(id string, t raft.Transport) raft.Transport
@@ -23,12 +23,12 @@ type testCluster struct {
 	nodes map[string]*Node
 }
 
-func startCluster(t *testing.T, size int) *testCluster {
+func startCluster(t testing.TB, size int) *testCluster {
 	t.Helper()
 	return startClusterWith(t, size, nil)
 }
 
-func startClusterWith(t *testing.T, size int, wrap func(string, raft.Transport) raft.Transport) *testCluster {
+func startClusterWith(t testing.TB, size int, wrap func(string, raft.Transport) raft.Transport) *testCluster {
 	t.Helper()
 	c := &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}, wrap: wrap}
 	listeners := map[string]net.Listener{}
