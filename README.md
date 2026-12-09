@@ -1,38 +1,166 @@
 # raftkv
 
-A replicated key-value store built on the Raft consensus algorithm, written in Go.
+[![ci](https://github.com/Cletches/raftkv/actions/workflows/ci.yml/badge.svg)](https://github.com/Cletches/raftkv/actions/workflows/ci.yml)
 
-**Status:** in development. The design is in [DESIGN.md](DESIGN.md).
+A replicated key-value store built on the [Raft](https://raft.github.io/raft.pdf) consensus algorithm, written in Go from scratch.
 
-v1 runs a fixed 5-node cluster with leader election, log replication, durable state, and linearizable `Put` / `Get` / `Delete`. A write is acknowledged only after a majority has it on disk.
+A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are down or cut off. Every operation is linearizable: once a write is acknowledged, every later read sees it, whichever node it goes to and whatever failed in between.
 
-## Demo with Docker
+**Status:** v1 is complete. The design and its trade-offs are in [DESIGN.md](DESIGN.md).
+
+## What v1 guarantees
+
+- **No lost writes.** A write is acknowledged only after a majority of nodes have it on disk (fsynced), so it survives any 2 nodes crashing.
+- **No stale reads.** Reads go through the Raft log like writes, so a deposed leader can't answer from old data.
+- **Exactly-once retries.** The client tags each operation with a client ID and sequence number. A request retried after a timeout is applied once, not twice.
+- **Crash recovery.** Term, vote and log are written to disk before a node answers any RPC that depends on them. A restarted node rebuilds its state from its log. Log records carry a CRC32, and a torn write at the end is detected and dropped.
+- **Automatic failover.** When the leader dies, the others elect a new one, usually within a few hundred milliseconds. The client finds the new leader on its own.
+
+## Demo
+
+With Docker running:
 
 ```sh
-./scripts/demo.sh        # 5 nodes, write, kill the leader, keep going
-docker compose run --rm kvctl get city
-docker compose down -v   # stop and delete the data volumes
+./scripts/demo.sh
 ```
 
-The script prints the leader, kills it, shows the new leader the cluster elects, and keeps reading and writing with 4 of 5 nodes. Then it brings the old leader back as a follower.
+The script starts 5 nodes, writes a key, kills the leader, keeps reading and writing with the 4 that are left, then brings the old leader back as a follower:
 
-## Try it without Docker
+```
+==> Writing city=Accra
+OK
+Accra
+
+==> Killing the leader (n5)
+New leader is n2 (term 3)
+
+==> Reading and writing with 4 of 5 nodes
+Accra
+OK
+Kumasi
+
+==> Bringing n5 back; it rejoins as a follower
+Leader is still n2 (term 3): n5 rejoined without forcing an election.
+```
+
+The cluster keeps running afterwards, so you can try it yourself:
+
+```sh
+docker compose run --rm kvctl get city    # Kumasi
+docker compose kill n1 n2                 # 3 of 5 left: still a majority
+docker compose run --rm kvctl put food jollof
+docker compose kill n3                    # 2 of 5: no majority, writes time out
+docker compose start n1 n2 n3
+docker compose down -v                    # stop and delete the data
+```
+
+## Run it without Docker
+
+Needs Go 1.24 or later. From a clone of this repo:
 
 ```sh
 go build -o bin/ ./cmd/...
-cp cluster.example.json cluster.json
+cp cluster.example.json cluster.json     # 5 nodes on 127.0.0.1:7001-7005
 
-# five nodes, one terminal each (or append & to background them)
-for i in 1 2 3 4 5; do ./bin/raftkv -id n$i -config cluster.json -v & done
+mkdir -p logs
+for i in 1 2 3 4 5; do ./bin/raftkv -id n$i -config cluster.json -v > logs/n$i.log 2>&1 & done
 
-./bin/kvctl put city Accra
-./bin/kvctl get city          # Accra
-# kill the leader (its log says "became leader"); the cluster elects a new one
-./bin/kvctl put city Kumasi   # still works with 4 of 5 nodes
-./bin/kvctl get city          # Kumasi
+./bin/kvctl put city Accra               # OK
+./bin/kvctl get city                     # Accra
+
+grep -h 'became leader' logs/*.log | sort | tail -1    # e.g. [n2] became leader for term 1
+pkill -f 'raftkv -id n2 '                # kill the leader
+./bin/kvctl put city Kumasi              # still works with 4 of 5 nodes
+
+pkill -f bin/raftkv                      # stop everything
 ```
 
-Data lives in `data/<id>/`. Stop and restart a node and it rebuilds its state from its log.
+Each node keeps its data in `data/<id>/`, so a restarted node picks up where it left off.
+
+Or install the binaries with `go install github.com/Cletches/raftkv/cmd/...@latest`.
+
+## Usage
+
+**`raftkv`** runs one node:
+
+```sh
+raftkv -id n1 -config cluster.json [-data ./data/n1] [-v]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `-id` | This node's ID, as listed in the cluster file. Required. |
+| `-config` | Cluster file. Default `cluster.json`. |
+| `-data` | Directory for this node's state and log. Default `data/<id>`. |
+| `-v` | Log elections and leadership changes. |
+
+**`kvctl`** is the command-line client. It finds the leader and retries on its own:
+
+```sh
+kvctl [-config cluster.json] [-timeout 10s] put KEY VALUE
+kvctl [-config cluster.json] [-timeout 10s] get KEY       # exits 1 if the key doesn't exist
+kvctl [-config cluster.json] [-timeout 10s] delete KEY
+```
+
+**The cluster file** lists every node's ID and address. Both binaries read the same file:
+
+```json
+{
+  "nodes": {
+    "n1": "127.0.0.1:7001",
+    "n2": "127.0.0.1:7002",
+    "n3": "127.0.0.1:7003",
+    "n4": "127.0.0.1:7004",
+    "n5": "127.0.0.1:7005"
+  }
+}
+```
+
+Each node serves both the Raft peer RPCs and the client API over gRPC on its one address.
+
+## How it works
+
+```
+ kvctl ──Put/Get/Delete──▶ any node ──not leader? hint──▶ leader
+                                                            │
+                     KV state machine ◀──apply── Raft core ─┼──AppendEntries──▶ 4 followers
+                     (map + client dedupe)          │       │
+                                                    ▼       │
+                                       disk: state file + CRC-checked log
+```
+
+1. The client sends the operation to a node. A follower answers "not leader" with a hint, and the client retries at the leader.
+2. The leader appends the operation to its log on disk and replicates it to the followers.
+3. Once a majority has the entry on disk, and it is from the leader's current term (the Figure 8 rule in the Raft paper), it is committed.
+4. Every node applies committed entries in order to its in-memory map. The leader answers the client once the entry is applied.
+
+[DESIGN.md](DESIGN.md) has the full rules, the timing choices (150–300 ms election timeout, 50 ms heartbeats, 100 ms RPC timeout), and the invariants the tests check.
+
+## How it's tested
+
+Most Raft bugs only appear under crashes and partitions, so the tests create plenty of both:
+
+- **Simulated network.** `internal/raft` runs whole clusters in one process over a fake network that drops, delays and partitions messages. A watcher fails the test the moment two nodes lead the same term (Election Safety), or two nodes apply different entries at the same index (State Machine Safety).
+- **Scenarios:** a leader crash during writes, followers catching up after a disconnect, minority and majority partitions, a three-way split with no majority, a cut-off old leader whose uncommitted entries must be discarded, single-node and whole-cluster restarts from disk, no acknowledgement without a majority, and the Figure 8 commit case.
+- **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. `TestReplicationUnderChaos` does the same while writes are in flight.
+- **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so serving reads from a node's local map would fail the check.
+- **Storage.** Round trips and corruption detection for the state file and the log, and recovery from a torn write at the end of the log.
+
+CI runs `gofmt`, `go vet` and `go test -race -count=3 ./...` on every push and pull request.
+
+```sh
+make test    # go vet + go test -race
+```
+
+## Limitations
+
+v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
+
+- **No snapshots or log compaction.** The log grows without limit, and a restart replays all of it.
+- **Fixed membership.** The node list comes from the cluster file at startup. Adding or removing nodes means restarting the cluster.
+- **Reads cost a log round trip.** ReadIndex reads, which avoid it, are planned.
+- **No PreVote or check-quorum.** A node that rejoins after a partition can force a needless election. A leader cut off with a minority keeps believing it leads until it hears a higher term. Neither affects safety: that leader's writes never commit, and its reads go through the log.
+- **No TLS or authentication**, and no sharding.
 
 ## Layout
 
@@ -43,17 +171,9 @@ Data lives in `data/<id>/`. Stop and restart a node and it rebuilds its state fr
 | `internal/transport` | Raft RPCs over gRPC |
 | `internal/kv` | State machine with per-client dedupe, KV gRPC server, client |
 | `internal/server` | Wires one node together |
+| `internal/config` | Cluster file shared by both binaries |
 | `cmd/raftkv`, `cmd/kvctl` | Node binary and command-line client |
-
-## Tests
-
-```sh
-go test -race ./...
-```
-
-The Raft tests run whole clusters over a simulated network that drops, delays, and partitions messages, and fail on any Election Safety or State Machine Safety violation.
-
-`internal/server` runs 5 real nodes over gRPC while concurrent clients read and write, and the leader is repeatedly cut off from its peers or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every read must return a value consistent with some single order of all the operations.
+| `proto/` | gRPC definitions; generated code is in `gen/` (`make proto`) |
 
 ## License
 
