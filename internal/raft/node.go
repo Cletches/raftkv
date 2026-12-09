@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 )
@@ -40,6 +41,19 @@ type Node struct {
 	// Leader-only state, reset on every election win.
 	nextIndex  map[string]uint64
 	matchIndex map[string]uint64
+
+	// ReadIndex state (DESIGN.md, Reads). readSeq numbers leadership
+	// checks: every AppendEntries carries the readSeq current when it was
+	// sent, and ackedSeq holds the highest one each peer has answered in
+	// this term. A read registered at seq s is confirmed once a majority,
+	// counting the leader, has answered s or later.
+	readSeq  uint64
+	ackedSeq map[string]uint64
+	reads    []*pendingRead
+	// termCommitted is closed once this leader commits an entry from its
+	// own term, or when it stops leading. Until then its commitIndex may
+	// not cover everything earlier leaders committed, so reads wait.
+	termCommitted chan struct{}
 
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
@@ -129,6 +143,7 @@ func (n *Node) Stop() {
 	n.stopped = true
 	close(n.stopCh)
 	n.cancel()
+	n.endLeadershipLocked(ErrStopped)
 	n.mu.Unlock()
 	n.wg.Wait()
 }
@@ -174,6 +189,120 @@ func (n *Node) Propose(cmd []byte) (index, term uint64, isLeader bool, err error
 		n.replicateLocked(peer)
 	}
 	return e.Index, e.Term, true, nil
+}
+
+// --- reads ---------------------------------------------------------------
+
+// pendingRead is a ReadIndex call waiting for a majority to confirm that
+// this node is still leader.
+type pendingRead struct {
+	index uint64
+	seq   uint64
+	done  chan error // buffered, size 1
+}
+
+// ReadIndex returns an index at which a linearizable read can be served
+// without writing to the log (Raft thesis, section 6.4). Once the state
+// machine has applied through the returned index, reading it reflects
+// every write that committed before ReadIndex was called.
+//
+// Only the leader answers. Before returning it does two things. It waits
+// until an entry from its own term has committed, so its commitIndex
+// covers everything earlier leaders committed. Then it records that
+// commitIndex and confirms it is still leader: a majority must answer an
+// AppendEntries sent after the index was recorded. A leader cut off from
+// a majority never confirms, so it can't serve a stale read; the call
+// ends with the context instead.
+//
+// It returns ErrNotLeader if the node is not leader or stops leading
+// first, ErrStopped after Stop, or the context's error.
+func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
+	n.mu.Lock()
+	for {
+		if n.stopped {
+			n.mu.Unlock()
+			return 0, ErrStopped
+		}
+		if n.state != Leader {
+			n.mu.Unlock()
+			return 0, ErrNotLeader
+		}
+		if n.log[n.commitIndex].Term == n.currentTerm {
+			break
+		}
+		// Newly elected: wait for the no-op (or any entry of this term)
+		// to commit, then check again.
+		wait := n.termCommitted
+		n.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+		n.mu.Lock()
+	}
+
+	n.readSeq++
+	r := &pendingRead{index: n.commitIndex, seq: n.readSeq, done: make(chan error, 1)}
+	n.reads = append(n.reads, r)
+	n.confirmReadsLocked() // a 1-node cluster confirms on its own
+	if len(n.reads) > 0 {
+		// Every AppendEntries sent from here on carries the new readSeq,
+		// and any answer to one in this term counts as a confirmation.
+		n.broadcastLocked()
+	}
+	n.mu.Unlock()
+
+	select {
+	case err := <-r.done:
+		if err != nil {
+			return 0, err
+		}
+		return r.index, nil
+	case <-ctx.Done():
+		n.mu.Lock()
+		n.reads = slices.DeleteFunc(n.reads, func(p *pendingRead) bool { return p == r })
+		n.mu.Unlock()
+		return 0, ctx.Err()
+	}
+}
+
+// confirmReadsLocked completes every pending read that a majority,
+// counting this leader, has confirmed.
+func (n *Node) confirmReadsLocked() {
+	if len(n.reads) == 0 {
+		return
+	}
+	keep := n.reads[:0]
+	for _, r := range n.reads {
+		acks := 1 // this leader
+		for _, p := range n.peers {
+			if n.ackedSeq[p] >= r.seq {
+				acks++
+			}
+		}
+		if n.hasMajority(acks) {
+			r.done <- nil
+		} else {
+			keep = append(keep, r)
+		}
+	}
+	clear(n.reads[len(keep):])
+	n.reads = keep
+}
+
+// endLeadershipLocked fails every pending read with err and wakes reads
+// waiting for this term's first commit, so they see the node no longer
+// leads. Call it whenever the node stops being leader, and on Stop.
+func (n *Node) endLeadershipLocked(err error) {
+	for _, r := range n.reads {
+		r.done <- err
+	}
+	n.reads = nil
+	if n.termCommitted != nil {
+		close(n.termCommitted)
+		n.termCommitted = nil
+	}
 }
 
 func (n *Node) run() {
@@ -282,6 +411,10 @@ func (n *Node) becomeLeaderLocked() {
 		n.matchIndex[p] = 0
 	}
 	n.matchIndex[n.cfg.ID] = last
+	// Acknowledgements from an earlier term must not confirm reads in
+	// this one.
+	n.ackedSeq = make(map[string]uint64, len(n.peers))
+	n.termCommitted = make(chan struct{})
 
 	// A no-op in the new term lets entries from earlier terms commit
 	// without waiting for a client write (DESIGN.md, leader rule 5).
@@ -290,6 +423,7 @@ func (n *Node) becomeLeaderLocked() {
 		// Without it on disk we cannot lead safely. Step back and let the
 		// election timer try again.
 		n.logf("persist no-op failed: %v", err)
+		n.endLeadershipLocked(ErrNotLeader)
 		n.state = Follower
 		n.leaderID = ""
 		n.resetElectionTimerLocked()
@@ -337,10 +471,13 @@ func (n *Node) replicateLocked(peer string) {
 		LeaderCommit: n.commitIndex,
 	}
 	n.wg.Add(1)
-	go n.sendAppend(peer, args)
+	go n.sendAppend(peer, args, n.readSeq)
 }
 
-func (n *Node) sendAppend(peer string, args *AppendEntriesArgs) {
+// sendAppend sends args to peer and handles the reply. readSeq is the
+// node's readSeq when args was built; an answer in this term confirms
+// leadership for every read registered at or before it.
+func (n *Node) sendAppend(peer string, args *AppendEntriesArgs, readSeq uint64) {
 	defer n.wg.Done()
 	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 	defer cancel()
@@ -361,6 +498,12 @@ func (n *Node) sendAppend(peer string, args *AppendEntriesArgs) {
 	// Ignore replies from an earlier term or after losing leadership.
 	if n.state != Leader || n.currentTerm != args.Term {
 		return
+	}
+	// The peer answered in our term, so it still accepts us as leader,
+	// whether or not its log matched. That is what confirms reads.
+	if readSeq > n.ackedSeq[peer] {
+		n.ackedSeq[peer] = readSeq
+		n.confirmReadsLocked()
 	}
 	if reply.Success {
 		match := args.PrevLogIndex + uint64(len(args.Entries))
@@ -418,6 +561,10 @@ func (n *Node) setCommitLocked(idx uint64) {
 	select {
 	case n.applyCh <- struct{}{}:
 	default: // already signalled
+	}
+	if n.state == Leader && n.termCommitted != nil && n.log[idx].Term == n.currentTerm {
+		close(n.termCommitted) // reads can now trust commitIndex
+		n.termCommitted = nil
 	}
 }
 
@@ -567,6 +714,7 @@ func (n *Node) stepDownLocked(term uint64) error {
 		// fresh one it would start an election on the next tick and
 		// disrupt the new leader.
 		n.resetElectionTimerLocked()
+		n.endLeadershipLocked(ErrNotLeader)
 	}
 	if n.state != Follower {
 		n.logf("stepping down to follower in term %d", n.currentTerm)

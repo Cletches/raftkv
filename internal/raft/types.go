@@ -100,3 +100,7 @@ type LogStore interface {
 
 // ErrStopped is returned by RPC handlers after the node has been stopped.
 var ErrStopped = errors.New("raft: node stopped")
+
+// ErrNotLeader is returned by ReadIndex on a node that is not the leader,
+// or that stopped leading before the read was confirmed.
+var ErrNotLeader = errors.New("raft: not the leader")

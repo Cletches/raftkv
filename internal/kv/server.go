@@ -24,6 +24,7 @@ var errLostLeadership = errors.New("kv: leadership lost before the command commi
 // Proposer is the part of *raft.Node the server needs.
 type Proposer interface {
 	Propose(cmd []byte) (index, term uint64, isLeader bool, err error)
+	ReadIndex(ctx context.Context) (uint64, error)
 	Status() (term uint64, state raft.State, leaderID string)
 }
 
@@ -45,6 +46,10 @@ type Server struct {
 	node    Proposer
 	sm      *StateMachine
 	waiters map[uint64]*waiter
+	// applied is the index of the last entry applied to sm. appliedCh is
+	// closed and replaced on every apply, so reads can wait for an index.
+	applied   uint64
+	appliedCh chan struct{}
 }
 
 // NewServer returns a server with an empty state machine.
@@ -53,6 +58,7 @@ func NewServer() *Server {
 		ApplyTimeout: DefaultApplyTimeout,
 		sm:           NewStateMachine(),
 		waiters:      map[uint64]*waiter{},
+		appliedCh:    make(chan struct{}),
 	}
 }
 
@@ -85,6 +91,9 @@ func (s *Server) Apply(e raft.LogEntry) {
 			r = s.sm.Apply(cmd)
 		}
 	}
+	s.applied = e.Index
+	close(s.appliedCh)
+	s.appliedCh = make(chan struct{})
 
 	w, ok := s.waiters[e.Index]
 	if !ok {
@@ -173,18 +182,49 @@ func (s *Server) Put(ctx context.Context, req *kvv1.PutRequest) (*kvv1.PutRespon
 	return &kvv1.PutResponse{Header: h}, nil
 }
 
-// Get implements kvv1.KVServer. Reads go through the log too, so a deposed
-// leader can't serve a stale value (DESIGN.md: ReadIndex is phase 2).
+// Get implements kvv1.KVServer. It serves the read from this node's state
+// machine without writing to the log, using ReadIndex (DESIGN.md, Reads):
+// the leader confirms with a majority that it still leads, then answers
+// once it has applied through the commit index it recorded. A deposed or
+// cut-off leader can't get that confirmation, so it never serves a stale
+// value; the client times out there and tries another node.
 func (s *Server) Get(ctx context.Context, req *kvv1.GetRequest) (*kvv1.GetResponse, error) {
-	id, seq, err := s.header(req.GetHeader())
-	if err != nil {
+	if _, _, err := s.header(req.GetHeader()); err != nil {
 		return nil, err
 	}
-	r, h, err := s.submit(ctx, &kvv1.Command{Op: kvv1.Command_OP_GET, Key: req.GetKey(), ClientId: id, Seq: seq})
-	if err != nil {
-		return nil, err
+	s.mu.Lock()
+	node := s.node
+	s.mu.Unlock()
+	if node == nil {
+		return nil, status.Error(codes.Unavailable, "kv: node not ready")
 	}
-	return &kvv1.GetResponse{Header: h, Found: r.Found, Value: r.Value}, nil
+
+	ctx, cancel := context.WithTimeout(ctx, s.ApplyTimeout)
+	defer cancel()
+	idx, err := node.ReadIndex(ctx)
+	switch {
+	case errors.Is(err, raft.ErrNotLeader):
+		_, _, leader := node.Status()
+		return &kvv1.GetResponse{Header: &kvv1.ResponseHeader{NotLeader: true, LeaderId: leader}}, nil
+	case err != nil:
+		return nil, status.Error(codes.Unavailable, "kv: could not confirm leadership for a read: "+err.Error())
+	}
+
+	for {
+		s.mu.Lock()
+		if s.applied >= idx {
+			r := s.sm.Get(req.GetKey())
+			s.mu.Unlock()
+			return &kvv1.GetResponse{Header: &kvv1.ResponseHeader{}, Found: r.Found, Value: r.Value}, nil
+		}
+		wait := s.appliedCh
+		s.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, status.Error(codes.Unavailable, "kv: timed out waiting to apply through the read index")
+		}
+	}
 }
 
 // Delete implements kvv1.KVServer.
