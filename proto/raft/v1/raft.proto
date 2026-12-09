@@ -16,6 +16,10 @@ message RequestVoteRequest {
   string candidate_id = 2;
   uint64 last_log_index = 3;
   uint64 last_log_term = 4;
+  // A pre-vote asks whether the receiver would vote in term, without
+  // changing its state. Nodes from before v1.2 ignore this field and treat
+  // the request as a real vote; that is safe, just disruptive.
+  bool pre_vote = 5;
 }
 
 message RequestVoteResponse {

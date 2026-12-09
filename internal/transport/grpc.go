@@ -45,6 +45,7 @@ func (s *Server) RequestVote(_ context.Context, req *raftv1.RequestVoteRequest) 
 		CandidateID:  req.GetCandidateId(),
 		LastLogIndex: req.GetLastLogIndex(),
 		LastLogTerm:  req.GetLastLogTerm(),
+		PreVote:      req.GetPreVote(),
 	})
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
@@ -151,6 +152,7 @@ func (c *Client) RequestVote(ctx context.Context, peer string, args *raft.Reques
 		CandidateId:  args.CandidateID,
 		LastLogIndex: args.LastLogIndex,
 		LastLogTerm:  args.LastLogTerm,
+		PreVote:      args.PreVote,
 	})
 	c.record(peer, err)
 	if err != nil {

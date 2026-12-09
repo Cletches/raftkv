@@ -20,7 +20,8 @@ type simNet struct {
 	mu        sync.Mutex
 	nodes     map[string]*Node
 	connected map[string]bool
-	group     map[string]int // nodes talk only within the same group
+	group     map[string]int     // nodes talk only within the same group
+	cut       map[[2]string]bool // single links cut in both directions
 	rng       *rand.Rand
 	dropRate  float64       // chance a request or reply is lost
 	maxDelay  time.Duration // each request waits up to this long
@@ -31,6 +32,7 @@ func newSimNet(seed int64) *simNet {
 		nodes:     map[string]*Node{},
 		connected: map[string]bool{},
 		group:     map[string]int{},
+		cut:       map[[2]string]bool{},
 		rng:       rand.New(rand.NewSource(seed)),
 	}
 }
@@ -52,7 +54,7 @@ func (s *simNet) setConnected(id string, up bool) {
 func (s *simNet) route(from, to string) (*Node, time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.connected[from] || !s.connected[to] || s.group[from] != s.group[to] {
+	if !s.connected[from] || !s.connected[to] || s.group[from] != s.group[to] || s.cut[link(from, to)] {
 		return nil, 0
 	}
 	if s.dropRate > 0 && s.rng.Float64() < s.dropRate {
@@ -63,6 +65,14 @@ func (s *simNet) route(from, to string) (*Node, time.Duration) {
 		delay = time.Duration(s.rng.Int63n(int64(s.maxDelay)))
 	}
 	return s.nodes[to], delay
+}
+
+// link names the connection between two nodes, whichever way round.
+func link(a, b string) [2]string {
+	if a > b {
+		a, b = b, a
+	}
+	return [2]string{a, b}
 }
 
 // deliver sends one request and returns its reply, honouring partitions,
@@ -120,6 +130,7 @@ type cluster struct {
 	stores map[string]*memStable
 	logs   map[string]*memLog
 	seed   int64
+	tune   func(*Config) // adjusts every node's config; may be nil
 
 	mu    sync.Mutex
 	nodes map[string]*Node
@@ -138,7 +149,15 @@ type cluster struct {
 
 func newCluster(t *testing.T, size int, seed int64) *cluster {
 	t.Helper()
+	return newClusterWith(t, size, seed, nil)
+}
+
+// newClusterWith is newCluster with tune applied to every node's config,
+// for tests that need a feature off or a timing changed.
+func newClusterWith(t *testing.T, size int, seed int64, tune func(*Config)) *cluster {
+	t.Helper()
 	c := &cluster{
+		tune:      tune,
 		t:         t,
 		net:       newSimNet(seed),
 		stores:    map[string]*memStable{},
@@ -169,7 +188,7 @@ func newCluster(t *testing.T, size int, seed int64) *cluster {
 func (c *cluster) startNode(id string) {
 	c.t.Helper()
 	c.seed++
-	n, err := NewNode(Config{
+	cfg := Config{
 		ID:        id,
 		Peers:     c.ids,
 		Transport: &simTransport{net: c.net, from: id},
@@ -177,7 +196,11 @@ func (c *cluster) startNode(id string) {
 		Log:       c.logs[id],
 		Apply:     func(e LogEntry) { c.onApply(id, e) },
 		Seed:      c.seed,
-	})
+	}
+	if c.tune != nil {
+		c.tune(&cfg)
+	}
+	n, err := NewNode(cfg)
 	if err != nil {
 		c.t.Fatalf("NewNode(%s): %v", id, err)
 	}
@@ -242,11 +265,21 @@ func (c *cluster) split(groups ...[]string) {
 	}
 }
 
-// heal removes every partition. Disconnected nodes stay disconnected.
+// cutLink breaks the connection between a and b only. Each can still
+// reach everyone else.
+func (c *cluster) cutLink(a, b string) {
+	c.net.mu.Lock()
+	defer c.net.mu.Unlock()
+	c.net.cut[link(a, b)] = true
+}
+
+// heal removes every partition and cut link. Disconnected nodes stay
+// disconnected.
 func (c *cluster) heal() {
 	c.net.mu.Lock()
 	defer c.net.mu.Unlock()
 	clear(c.net.group)
+	clear(c.net.cut)
 }
 
 // without returns the cluster's IDs minus the given ones, in order.

@@ -1,6 +1,6 @@
 # raftkv v1 design
 
-Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09.
+Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote and check-quorum came after v1.0.0 and are described in their own sections.
 
 ## Goals and non-goals
 
@@ -66,12 +66,36 @@ Every node is a follower, a candidate, or a leader. Within one term at most one 
 
 **Rules**
 
-1. A follower resets its election timer only when it gets a valid AppendEntries from the current leader or grants a vote. A rejected RPC does not reset it.
-2. When the timer fires, the node increments `currentTerm`, votes for itself, persists both, and sends RequestVote to every peer in parallel.
+1. A follower resets its election timer only when it gets a valid AppendEntries from the current leader or grants a vote. A rejected RPC does not reset it, and neither does granting a pre-vote.
+2. When the timer fires, the node first runs a pre-vote (see PreVote). Only if a majority would vote for it does it increment `currentTerm`, vote for itself, persist both, and send RequestVote to every peer in parallel.
 3. A node grants a vote only if the candidate's term ≥ its own, it hasn't voted for someone else this term, and the candidate's log is at least as up to date. Up to date means a higher last-entry term, or the same last-entry term and a last index ≥ its own.
 4. A candidate becomes leader when it holds votes from a majority, counting itself. It immediately sends heartbeats.
 5. Any RPC, request or reply, that carries a higher term makes the node adopt that term, clear `votedFor`, and step down to follower.
 6. A candidate that sees an AppendEntries from a leader with term ≥ its own steps down to follower.
+7. A leader that has not heard from a majority, counting itself, within the maximum election timeout steps down (see Check-quorum).
+
+### PreVote
+
+Rule 5 lets any node with a higher term unseat a working leader. Without a guard, that happens for nothing whenever one node loses touch: a node cut off on its own keeps timing out and raising its term, and when it rejoins, its high term forces an election. The same happens to a follower that loses only its link to the leader while it can still reach everyone else. PreVote (Raft thesis, section 9.6) stops both:
+
+1. When its timer fires, the node sends RequestVote with `pre_vote` set and the term it *would* stand in (`currentTerm + 1`). It changes nothing locally: no new term, no vote, no role change.
+2. A receiver says yes only if that term is above its own, it is not the leader, it has not heard from a leader within the minimum election timeout (150 ms), and the candidate's log is at least as up to date as its own. It changes nothing either: a pre-vote promises nothing, so nothing is persisted and its timer keeps running.
+3. With yeses from a majority, counting itself, the node starts a real election (rule 2). Otherwise it waits for its next timeout and asks again.
+4. A refusal that carries a higher term means the node was behind. It adopts that term as a follower, with no vote cast, so it can take part in the next election.
+
+A cut-off node never gets a majority, so its term stays put and it rejoins quietly. A node that can still reach the others hears no from all of them while they hear from the leader.
+
+**Upgrading.** Nodes from v1.1 and earlier ignore the `pre_vote` field and treat the request as a real vote: they raise their term and vote. That is still safe, since each node still votes at most once per term, but it brings back the disruption PreVote prevents until every node is upgraded. A grant that comes back with the candidate's next term is counted as a yes, so the election that follows uses that term rather than one beyond it. `Config.DisablePreVote` turns the feature off.
+
+### Check-quorum
+
+Without it, a leader cut off with a minority believes it leads until it hears a higher term, which may not happen until the partition heals. Its writes never commit and ReadIndex never confirms its reads, so this is safe. But clients that reach it wait for their timeouts instead of being redirected. With check-quorum (thesis, section 6.2):
+
+- The leader records when each peer last answered an AppendEntries in its term. Any answer counts, including a log mismatch, because it shows the peer still accepts this leader. On winning, every peer starts with a fresh window.
+- On each tick, if fewer than a majority, counting itself, have answered within the maximum election timeout (300 ms), it steps down to follower. It keeps its term (it has seen no newer one) and clears its leader hint.
+- Once it steps down, waiting reads fail with "not leader" and new requests are redirected at once, so clients move on within about 300 ms rather than after the 1 s apply timeout. A write already waiting still waits out its timeout: its entry may yet be committed by a later leader, and the client's retry is deduplicated either way.
+
+Check-quorum makes the minority side give up; PreVote stops it from coming back with a higher term. Together they keep a cut-off leader from disturbing the majority on either side of a partition. Neither is needed for safety. ReadIndex does not rely on check-quorum's timing; its tests turn check-quorum off to show that it stands on its own. `Config.DisableCheckQuorum` turns it off.
 
 ## Log replication and commit
 
@@ -123,7 +147,7 @@ Writes go through the Raft log. Reads use ReadIndex (see Reads below), which kee
 
 ### Reads
 
-A leader's local map can be stale: a leader cut off from the others still believes it leads (there is no check-quorum), while the majority elects a new leader and commits newer writes. Serving reads straight from the map would return old data. ReadIndex (Raft thesis, section 6.4) rules that out without logging the read:
+A leader's local map can be stale: a leader cut off from the others can still believe it leads, at least until check-quorum makes it step down, while the majority elects a new leader and commits newer writes. Serving reads straight from the map would return old data. ReadIndex (Raft thesis, section 6.4) rules that out without logging the read:
 
 1. **Only the leader answers.** A follower returns "not leader" with a hint.
 2. **Wait for a commit in the current term.** A new leader's `commitIndex` may not cover everything earlier leaders committed until an entry of its own term commits. The no-op it appends on election does that within one round trip.
@@ -131,7 +155,7 @@ A leader's local map can be stale: a leader cut off from the others still believ
 4. **Confirm leadership.** Every AppendEntries carries a read sequence number; a read registered at number `s` is confirmed once a majority, counting the leader, has answered an AppendEntries numbered `s` or later in the current term. Any answer in the term counts, even a log mismatch, because the peer has accepted this leader. A new read sends a round right away, and reads that arrive together share it.
 5. **Wait until applied** through the read index, then read the local map.
 
-If the leader steps down first, waiting reads fail with "not leader". A leader cut off from a majority never confirms, so the read times out (after 1 s, the apply timeout) and the client tries another node.
+If the leader steps down first, waiting reads fail with "not leader". A leader cut off from a majority never confirms. Check-quorum steps it down within about 300 ms, and the read fails with "not leader". Even with check-quorum off, the read never succeeds: it times out (after 1 s, the apply timeout) and the client tries another node. ReadIndex's safety does not depend on any clock, only on the majority's answers.
 
 Cost: one round of heartbeats and no disk writes. On loopback with 5 nodes a `Get` dropped from about 10 ms (two fsyncs, as for a `Put`) to about 0.2 ms.
 
@@ -195,6 +219,7 @@ Decided 2026-12-03:
 | Log storage | Hand-written append-only file with CRC32 records |
 | Cluster size | Fixed at 5 nodes, which tolerates 2 failures |
 | Reads | Through the log in v1.0.0; ReadIndex since (see Reads) |
+| Disruptive elections | PreVote and check-quorum, both on by default (added after v1.1.0) |
 | Demo | `docker compose` with 5 nodes and a kill-the-leader script |
 | Old code | Start fully clean, reuse nothing |
 | Module path | `github.com/Cletches/raftkv` |

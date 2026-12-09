@@ -45,6 +45,20 @@ type Config struct {
 	HeartbeatInterval  time.Duration
 	RPCTimeout         time.Duration
 
+	// DisablePreVote turns off the pre-vote round. With it on (the
+	// default), a node whose election timer fires first asks the others
+	// whether they would vote for it, without raising its term. Only if a
+	// majority would does it start a real election. A node that was cut
+	// off and rejoins therefore can't force a needless election
+	// (DESIGN.md, PreVote).
+	DisablePreVote bool
+	// DisableCheckQuorum turns off check-quorum. With it on (the default),
+	// a leader that has not heard from a majority, counting itself,
+	// within ElectionTimeoutMax steps down to follower, so a leader cut
+	// off in a minority stops accepting requests (DESIGN.md,
+	// Check-quorum).
+	DisableCheckQuorum bool
+
 	// Seed for the election timeout jitter. Zero means seed from the clock.
 	Seed int64
 
