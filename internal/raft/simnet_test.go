@@ -26,6 +26,15 @@ type simNet struct {
 	rng       *rand.Rand
 	dropRate  float64       // chance a request or reply is lost
 	maxDelay  time.Duration // each request waits up to this long
+
+	// bandwidth, if set, holds every AppendEntries that carries entries
+	// for as long as its commands take to send at this many bytes per
+	// second, like a slow link. inflight and maxInflight count such calls
+	// per link, to check flow control.
+	bandwidth   int
+	inflight    map[[2]string]int
+	maxInflight int
+	transfers   map[[2]string]int // AppendEntries with entries sent, per link
 }
 
 func newSimNet(seed int64) *simNet {
@@ -34,6 +43,8 @@ func newSimNet(seed int64) *simNet {
 		connected: map[string]bool{},
 		group:     map[string]int{},
 		cut:       map[[2]string]bool{},
+		inflight:  map[[2]string]int{},
+		transfers: map[[2]string]int{},
 		rng:       rand.New(rand.NewSource(seed)),
 	}
 }
@@ -123,6 +134,34 @@ func (t *simTransport) InstallSnapshot(ctx context.Context, peer string, args *I
 }
 
 func (t *simTransport) AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error) {
+	if len(args.Entries) > 0 {
+		key := [2]string{t.from, peer}
+		t.net.mu.Lock()
+		t.net.inflight[key]++
+		t.net.transfers[key]++
+		t.net.maxInflight = max(t.net.maxInflight, t.net.inflight[key])
+		var delay time.Duration
+		if t.net.bandwidth > 0 {
+			size := 0
+			for _, e := range args.Entries {
+				size += len(e.Command)
+			}
+			delay = time.Duration(size) * time.Second / time.Duration(t.net.bandwidth)
+		}
+		t.net.mu.Unlock()
+		defer func() {
+			t.net.mu.Lock()
+			t.net.inflight[key]--
+			t.net.mu.Unlock()
+		}()
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
 	return deliver(ctx, t.net, t.from, peer, func(n *Node) (*AppendEntriesReply, error) {
 		return n.HandleAppendEntries(args)
 	})

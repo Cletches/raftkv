@@ -74,11 +74,16 @@ type Node struct {
 
 	// Snapshot state (DESIGN.md, Snapshots). pendingRestore is a snapshot
 	// installed from the leader that the apply goroutine has yet to hand
-	// to the state machine. sendingSnapshot marks peers with an
-	// InstallSnapshot in flight (leader only), so heartbeats don't start
-	// a second copy.
+	// to the state machine. sendingSnapshot holds, per peer, the cancel
+	// function of an InstallSnapshot in flight (leader only), so
+	// heartbeats don't start a second copy.
 	pendingRestore  *Snapshot
-	sendingSnapshot map[string]bool
+	sendingSnapshot map[string]context.CancelFunc
+	// appendInFlight holds, per peer, the cancel function of an
+	// AppendEntries carrying entries that is still in flight (leader
+	// only). Until it returns, heartbeats to that peer go without entries,
+	// so a slow transfer is not resent on every heartbeat.
+	appendInFlight map[string]context.CancelFunc
 
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
@@ -594,7 +599,8 @@ func (n *Node) becomeLeaderLocked() {
 	for _, p := range n.peers {
 		n.lastAck[p] = now
 	}
-	n.sendingSnapshot = make(map[string]bool, len(n.peers))
+	n.sendingSnapshot = make(map[string]context.CancelFunc, len(n.peers))
+	n.appendInFlight = make(map[string]context.CancelFunc, len(n.peers))
 
 	// A no-op in the new term lets entries from earlier terms commit
 	// without waiting for a client write (DESIGN.md, leader rule 5).
@@ -630,7 +636,17 @@ func (n *Node) broadcastLocked() {
 }
 
 // replicateLocked sends one AppendEntries to peer, starting at its
-// nextIndex, in the background.
+// nextIndex, in the background (DESIGN.md, Flow control).
+//
+// Entries and snapshots can be large, so they get a timeout scaled to
+// their size (transferTimeoutLocked), go out one at a time per peer, and
+// only to a peer that has answered within ElectionTimeoutMax. A transfer
+// already in flight to a peer that has since gone quiet is cancelled: a
+// transfer sent into a partition would otherwise hang for its whole
+// timeout and hold up the next one that long after the peer returns.
+// Every call still sends something: when a transfer can't go, it sends a
+// heartbeat (no entries), which keeps the peer from timing out and, once
+// answered, marks it reachable again.
 func (n *Node) replicateLocked(peer string) {
 	next := n.nextIndex[peer]
 	last := n.lastLogIndexLocked()
@@ -640,22 +656,31 @@ func (n *Node) replicateLocked(peer string) {
 	if next > last+1 {
 		next = last + 1
 	}
+	reachable := time.Since(n.lastAck[peer]) < n.cfg.ElectionTimeoutMax
+	if !reachable {
+		if cancel := n.appendInFlight[peer]; cancel != nil {
+			cancel()
+		}
+		if cancel := n.sendingSnapshot[peer]; cancel != nil {
+			cancel()
+		}
+	}
+	heartbeatOnly := !reachable || n.appendInFlight[peer] != nil
 	base := n.log[0].Index
 	if next <= base {
 		// The entries this peer needs were compacted into the snapshot.
-		// Send it only to a peer that has answered recently: to one that
-		// is down or cut off, the call would hang for SnapshotTimeout and
-		// hold up the next attempt that long after the peer returns.
-		if time.Since(n.lastAck[peer]) < n.cfg.ElectionTimeoutMax {
-			n.sendSnapshotLocked(peer)
-			return
+		if reachable {
+			n.sendSnapshotLocked(peer) // no-op if one is in flight
 		}
-		// Otherwise probe with the entries after the snapshot. Any answer
-		// marks the peer as reachable for the next heartbeat; a success
-		// means it already holds entry base and needs no snapshot.
+		// Heartbeat from just after the snapshot. If the peer already
+		// holds entry base, this succeeds and no snapshot is needed.
 		next = base + 1
+		heartbeatOnly = true
 	}
 	end := min(last+1, next+uint64(n.cfg.MaxEntriesPerAppend))
+	if heartbeatOnly {
+		end = next
+	}
 	args := &AppendEntriesArgs{
 		Term:         n.currentTerm,
 		LeaderID:     n.cfg.ID,
@@ -665,26 +690,45 @@ func (n *Node) replicateLocked(peer string) {
 		Entries:      append([]LogEntry(nil), n.log[next-base:end-base]...),
 		LeaderCommit: n.commitIndex,
 	}
+	timeout := n.cfg.RPCTimeout
+	if len(args.Entries) > 0 {
+		size := 0
+		for _, e := range args.Entries {
+			size += len(e.Command) + 16 // index and term
+		}
+		timeout = n.transferTimeoutLocked(size)
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, timeout)
+	if len(args.Entries) > 0 {
+		n.appendInFlight[peer] = cancel
+	}
 	n.wg.Add(1)
-	go n.sendAppend(peer, args, n.readSeq)
+	go n.sendAppend(ctx, cancel, peer, args, n.readSeq)
+}
+
+// transferTimeoutLocked is how long an RPC carrying size bytes may take:
+// the RPC timeout, plus the time to send size bytes at MinTransferRate.
+// Small batches keep a timeout close to RPCTimeout, so a lost one is
+// retried quickly; large ones get as long as a slow link needs.
+func (n *Node) transferTimeoutLocked(size int) time.Duration {
+	return n.cfg.RPCTimeout + time.Duration(float64(size)/float64(n.cfg.MinTransferRate)*float64(time.Second))
 }
 
 // sendAppend sends args to peer and handles the reply. readSeq is the
 // node's readSeq when args was built; an answer in this term confirms
 // leadership for every read registered at or before it.
-func (n *Node) sendAppend(peer string, args *AppendEntriesArgs, readSeq uint64) {
+func (n *Node) sendAppend(ctx context.Context, cancel context.CancelFunc, peer string, args *AppendEntriesArgs, readSeq uint64) {
 	defer n.wg.Done()
-	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 	defer cancel()
 	reply, err := n.cfg.Transport.AppendEntries(ctx, peer, args)
-	if err != nil {
-		return // the next heartbeat retries
-	}
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.stopped {
-		return
+	if len(args.Entries) > 0 && n.state == Leader && n.currentTerm == args.Term {
+		delete(n.appendInFlight, peer)
+	}
+	if n.stopped || err != nil {
+		return // the next heartbeat retries
 	}
 	if reply.Term > n.currentTerm {
 		n.stepDownLocked(reply.Term)
@@ -712,8 +756,11 @@ func (n *Node) sendAppend(peer string, args *AppendEntriesArgs, readSeq uint64) 
 			n.nextIndex[peer] = match + 1
 		}
 		n.advanceCommitLocked()
-		if n.nextIndex[peer] <= n.lastLogIndexLocked() {
-			n.replicateLocked(peer) // more to send
+		// More to send, and no transfer in flight that will carry it.
+		// Checking keeps a heartbeat's reply from triggering another
+		// heartbeat while a transfer is still under way.
+		if n.nextIndex[peer] <= n.lastLogIndexLocked() && n.appendInFlight[peer] == nil {
+			n.replicateLocked(peer)
 		}
 		return
 	}
@@ -729,26 +776,33 @@ func (n *Node) sendAppend(peer string, args *AppendEntriesArgs, readSeq uint64) 
 // sendSnapshotLocked starts sending the latest snapshot to peer, unless a
 // send is already in flight.
 func (n *Node) sendSnapshotLocked(peer string) {
-	if n.sendingSnapshot[peer] {
+	if n.sendingSnapshot[peer] != nil {
 		return
 	}
-	n.sendingSnapshot[peer] = true
+	// The timeout depends on the snapshot's size, known only once it is
+	// read; replicateLocked can cancel through this context before then.
+	ctx, cancel := context.WithCancel(n.ctx)
+	n.sendingSnapshot[peer] = cancel
 	n.wg.Add(1)
-	go n.sendSnapshot(peer, &InstallSnapshotArgs{Term: n.currentTerm, LeaderID: n.cfg.ID}, n.readSeq)
+	go n.sendSnapshot(ctx, cancel, peer, &InstallSnapshotArgs{Term: n.currentTerm, LeaderID: n.cfg.ID}, n.readSeq)
 }
 
 // sendSnapshot reads the latest snapshot from the store and sends it to
 // peer. It reads without the lock: whatever snapshot is stored is
 // committed state, so a newer one than the caller saw is just as good.
-func (n *Node) sendSnapshot(peer string, args *InstallSnapshotArgs, readSeq uint64) {
+func (n *Node) sendSnapshot(ctx context.Context, cancel context.CancelFunc, peer string, args *InstallSnapshotArgs, readSeq uint64) {
 	defer n.wg.Done()
+	defer cancel()
 	snap, err := n.cfg.Snapshots.LoadSnapshot()
 	var reply *InstallSnapshotReply
 	if err == nil {
 		args.Snapshot = snap
-		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.SnapshotTimeout)
-		reply, err = n.cfg.Transport.InstallSnapshot(ctx, peer, args)
-		cancel()
+		n.mu.Lock()
+		timeout := n.transferTimeoutLocked(len(snap.Data))
+		n.mu.Unlock()
+		rctx, rcancel := context.WithTimeout(ctx, timeout)
+		reply, err = n.cfg.Transport.InstallSnapshot(rctx, peer, args)
+		rcancel()
 	}
 
 	n.mu.Lock()
@@ -781,7 +835,7 @@ func (n *Node) sendSnapshot(peer string, args *InstallSnapshotArgs, readSeq uint
 		n.nextIndex[peer] = snap.Index + 1
 	}
 	n.advanceCommitLocked()
-	if n.nextIndex[peer] <= n.lastLogIndexLocked() {
+	if n.nextIndex[peer] <= n.lastLogIndexLocked() && n.appendInFlight[peer] == nil {
 		n.replicateLocked(peer)
 	}
 }

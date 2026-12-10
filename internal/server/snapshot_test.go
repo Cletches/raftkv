@@ -118,3 +118,13 @@ func TestLargeValueRoundTrip(t *testing.T) {
 		t.Fatalf("Get(big) = %d bytes, %v, %v; want the 6 MiB value", len(v), ok, err)
 	}
 }
+
+// A large write must not depend on fitting inside the RPC timeout meant
+// for heartbeats. With a 15 ms RPC timeout, sending a 6 MiB entry always
+// takes longer than that; it has to commit anyway.
+func TestLargeEntryOutlastsRPCTimeout(t *testing.T) {
+	c := startClusterTuned(t, 3, nil, func(cfg *raft.Config) { cfg.RPCTimeout = 15 * time.Millisecond })
+	if err := c.client().Put(ctx(t, 20*time.Second), "big", bytes.Repeat([]byte("z"), 6<<20)); err != nil {
+		t.Fatal(err)
+	}
+}

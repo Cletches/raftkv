@@ -19,11 +19,10 @@ const (
 	DefaultMaxEntriesPerAppend = 256
 
 	// DefaultSnapshotThreshold is how many entries are applied between
-	// snapshots. DefaultSnapshotTimeout bounds one InstallSnapshot RPC,
-	// which carries the whole state machine and so can't share the short
-	// RPC timeout.
+	// snapshots. DefaultMinTransferRate is the slowest link speed, in
+	// bytes per second, that entries and snapshots are given time for.
 	DefaultSnapshotThreshold = 8192
-	DefaultSnapshotTimeout   = 5 * time.Second
+	DefaultMinTransferRate   = 1 << 20
 )
 
 // Config describes one node.
@@ -59,9 +58,11 @@ type Config struct {
 	// snapshot before the next is taken and the log compacted. Zero means
 	// DefaultSnapshotThreshold.
 	SnapshotThreshold uint64
-	// SnapshotTimeout bounds one InstallSnapshot RPC. Zero means
-	// DefaultSnapshotTimeout.
-	SnapshotTimeout time.Duration
+	// MinTransferRate, in bytes per second, sizes the timeout of an RPC
+	// that carries data (AppendEntries with entries, InstallSnapshot):
+	// RPCTimeout plus the time to send the payload at this rate. Votes and
+	// heartbeats use RPCTimeout alone. Zero means DefaultMinTransferRate.
+	MinTransferRate int64
 
 	// MaxEntriesPerAppend caps the entries in one AppendEntries call.
 	// Zero means DefaultMaxEntriesPerAppend.
@@ -124,7 +125,6 @@ func (c *Config) withDefaults() (Config, error) {
 		"ElectionTimeoutMax": out.ElectionTimeoutMax,
 		"HeartbeatInterval":  out.HeartbeatInterval,
 		"RPCTimeout":         out.RPCTimeout,
-		"SnapshotTimeout":    out.SnapshotTimeout,
 	} {
 		if d < 0 {
 			return out, fmt.Errorf("raft: %s must not be negative, got %v", name, d)
@@ -151,8 +151,11 @@ func (c *Config) withDefaults() (Config, error) {
 	if out.SnapshotThreshold == 0 {
 		out.SnapshotThreshold = DefaultSnapshotThreshold
 	}
-	if out.SnapshotTimeout == 0 {
-		out.SnapshotTimeout = DefaultSnapshotTimeout
+	if out.MinTransferRate < 0 {
+		return out, fmt.Errorf("raft: MinTransferRate must not be negative, got %d", out.MinTransferRate)
+	}
+	if out.MinTransferRate == 0 {
+		out.MinTransferRate = DefaultMinTransferRate
 	}
 	if out.ElectionTimeoutMax <= out.ElectionTimeoutMin {
 		return out, errors.New("raft: ElectionTimeoutMax must be greater than ElectionTimeoutMin")
