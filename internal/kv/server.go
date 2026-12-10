@@ -27,6 +27,7 @@ type Proposer interface {
 	Membership() raft.Membership
 	AddServer(ctx context.Context, id, addr string) error
 	RemoveServer(ctx context.Context, id string) error
+	TransferLeadership(ctx context.Context, id string) error
 }
 
 type waiter struct {

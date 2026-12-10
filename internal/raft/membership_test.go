@@ -230,7 +230,6 @@ func TestRemoveLeader(t *testing.T) {
 	c := newClusterWith(t, 3, 4, func(cfg *Config) { cfg.DisablePreVote = true })
 	c.propose("x", 2*time.Second)
 	old := c.checkOneLeader()
-	oldTerm := c.term(old)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := c.node(old).RemoveServer(ctx, old); err != nil {
@@ -244,6 +243,9 @@ func TestRemoveLeader(t *testing.T) {
 		t.Fatalf("removed node %s is leader", old)
 	}
 	c.propose("after", 2*time.Second)
+	// It may have learned the new leader's term from the handover; from
+	// here on nothing contacts it, so only campaigning could change it.
+	oldTerm := c.term(old)
 	time.Sleep(3 * DefaultElectionTimeoutMax)
 	if term := c.term(old); term != oldTerm {
 		t.Fatalf("removed leader %s moved from term %d to %d; it should not campaign", old, oldTerm, term)

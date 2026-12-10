@@ -13,6 +13,9 @@ service Raft {
   // has compacted into its snapshot. The whole snapshot goes in one
   // message; see DESIGN.md, Snapshots.
   rpc InstallSnapshot(InstallSnapshotRequest) returns (InstallSnapshotResponse);
+  // Sent by a leader handing over leadership: the receiver starts an
+  // election at once, skipping PreVote. See DESIGN.md, Leadership transfer.
+  rpc TimeoutNow(TimeoutNowRequest) returns (TimeoutNowResponse);
 }
 
 message RequestVoteRequest {
@@ -72,5 +75,14 @@ message InstallSnapshotRequest {
 }
 
 message InstallSnapshotResponse {
+  uint64 term = 1;
+}
+
+message TimeoutNowRequest {
+  uint64 term = 1;
+  string leader_id = 2;
+}
+
+message TimeoutNowResponse {
   uint64 term = 1;
 }

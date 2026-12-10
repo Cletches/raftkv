@@ -1,6 +1,6 @@
 # raftkv v1 design
 
-Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote, check-quorum, snapshots, and membership changes came after v1.0.0 and are described in their own sections.
+Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote, check-quorum, snapshots, membership changes, and leadership transfer came after v1.0.0 and are described in their own sections.
 
 ## Goals and non-goals
 
@@ -202,13 +202,33 @@ The non-voter step matters for availability. Adding an empty server straight awa
 
 **Removing a server.** `RemoveServer` appends a configuration without it. The leader stops replicating to it at once, so it is never told. When its election timer fires, PreVote keeps it from disrupting anyone: the remaining members have heard from the leader within the election timeout and refuse to vote. With PreVote off it could force elections, so stop a removed server once `RemoveServer` returns.
 
-A leader may remove itself. Until the change commits it keeps leading but doesn't count itself toward majorities (thesis, section 4.2.2). Once the change commits, it steps down, and the others elect a new leader after an election timeout. There is no leadership transfer to shorten that gap.
+A leader may remove itself. Until the change commits it keeps leading but doesn't count itself toward majorities (thesis, section 4.2.2). Once the change commits, it steps down and hands over to the voter whose log is furthest along, if that voter has the whole log (see Leadership transfer), so the cluster has a new leader in about one round trip. Otherwise the others elect one after an election timeout.
 
 **Addresses.** A configuration carries each member's address, so a server added later learns where everyone is from the configuration that added it. The node passes each new configuration to its transport (`Config.MembershipChanged`). Clients learn too: a "not leader" answer carries the leader's address as well as its ID, so a client can follow a redirect to a node that isn't in its own list.
 
 **Operating it.** The `Cluster` gRPC service (`AddServer`, `RemoveServer`, `ListMembers`) is served by the leader, with the same "not leader" redirects as the KV service. `kvctl add-server`, `remove-server` and `members` call it. Both changes are safe to retry: adding a server that is already a voter at that address, or removing one that is not a member, succeeds without changing anything.
 
 **Upgrading.** Nodes from v1.3 and earlier don't know configuration entries. Upgrade every node before the first change. Once a node has written a configuration entry or a snapshot in the new format, it can't be downgraded: older versions refuse the log (the marked term looks like a term from the future) and the snapshot file (an unknown version).
+
+## Leadership transfer
+
+An operator may want to move leadership before taking a node down for maintenance, or onto a better-placed node. Waiting for the leader to fail costs an election timeout with no leader; a handover costs about one round trip (thesis, section 3.10).
+
+`TransferLeadership(id)` on the leader:
+
+1. **Pauses writes.** While the transfer runs, `Propose` and membership changes fail with `ErrTransferInProgress`, so the leader's log stops growing and the target can catch up with it. Reads still work. Clients retry writes and land on the new leader.
+2. **Catches the target up.** The leader keeps replicating to it as usual. With no target named, it picks the voter whose log is furthest along.
+3. **Sends TimeoutNow** once the target's `matchIndex` reaches the leader's last entry.
+4. **The target starts an election at once**, skipping PreVote. A pre-vote would fail: the other followers have just heard from the leader, and PreVote refuses while a leader is in contact. The real vote has no such check, and the target wins it, because its log is as up to date as anyone's. The old leader steps down when it sees the higher term, in the vote request or in the reply to TimeoutNow.
+5. **Gives up after `ElectionTimeoutMax`** (300 ms) if the target hasn't taken over: the leader accepts writes again and the call returns `ErrTransferFailed`. If the target was elected anyway, after the leader gave up, that is an ordinary leader change.
+
+Only a voter takes over: a non-voter that receives TimeoutNow ignores it. A stale TimeoutNow from an earlier term is ignored too.
+
+The same handover runs, without the pause, when a leader removes itself: once its removal commits, it sends TimeoutNow to the furthest-along voter, if that voter has the whole log.
+
+`kvctl transfer-leader [ID]` calls it through the `Cluster` gRPC service. Naming a target makes it safe to retry: transferring to the current leader succeeds without doing anything.
+
+Nodes from v1.4 and earlier don't implement TimeoutNow. A transfer to one fails with `ErrTransferFailed` and changes nothing.
 
 ## KV store and client API
 
@@ -302,6 +322,7 @@ Decided 2026-12-03:
 | Disruptive elections | PreVote and check-quorum, both on by default (added after v1.1.0) |
 | Log growth | Snapshots every 8192 applied entries, sent whole in one InstallSnapshot RPC (added after v1.2.0) |
 | Membership | One server at a time; new servers join as non-voters and become voters once caught up (added after v1.3.0) |
+| Leadership transfer | TimeoutNow to a caught-up voter, which skips PreVote; writes pause for at most an election timeout (added after v1.4.0) |
 | Demo | `docker compose` with 5 nodes and a kill-the-leader script |
 | Old code | Start fully clean, reuse nothing |
 | Module path | `github.com/Cletches/raftkv` |

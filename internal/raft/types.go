@@ -106,12 +106,26 @@ type InstallSnapshotReply struct {
 	Term uint64
 }
 
+// TimeoutNowArgs is sent by a leader handing leadership to a follower: the
+// follower starts an election at once, skipping PreVote (DESIGN.md,
+// Leadership transfer).
+type TimeoutNowArgs struct {
+	Term     uint64
+	LeaderID string
+}
+
+// TimeoutNowReply is the answer to TimeoutNowArgs.
+type TimeoutNowReply struct {
+	Term uint64
+}
+
 // Transport sends RPCs to other nodes. Implementations must respect the
 // context deadline so a slow or dead peer can't block the caller.
 type Transport interface {
 	RequestVote(ctx context.Context, peer string, args *RequestVoteArgs) (*RequestVoteReply, error)
 	AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error)
 	InstallSnapshot(ctx context.Context, peer string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
+	TimeoutNow(ctx context.Context, peer string, args *TimeoutNowArgs) (*TimeoutNowReply, error)
 }
 
 // StableStore holds the state that must survive a crash: the current term
@@ -179,6 +193,22 @@ var (
 	// ErrAddressConflict means a member with that ID exists at another
 	// address. Remove it first.
 	ErrAddressConflict = errors.New("raft: member exists with a different address")
+)
+
+// Errors from TransferLeadership, and from calls refused while a transfer
+// is under way.
+var (
+	// ErrTransferInProgress means the leader is handing leadership to
+	// another node. It accepts no new entries meanwhile; retry shortly,
+	// at the new leader.
+	ErrTransferInProgress = errors.New("raft: leadership transfer in progress")
+	// ErrTransferFailed means the target did not take over within
+	// ElectionTimeoutMax. This node is still leader and accepts requests
+	// again.
+	ErrTransferFailed = errors.New("raft: leadership transfer did not complete in time")
+	// ErrNotVoter means the target is not a voting member, so it can't
+	// become leader.
+	ErrNotVoter = errors.New("raft: not a voting member")
 )
 
 // ErrNotLeader is returned by ReadIndex on a node that is not the leader,

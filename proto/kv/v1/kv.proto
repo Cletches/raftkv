@@ -24,6 +24,9 @@ service Cluster {
   rpc RemoveServer(RemoveServerRequest) returns (RemoveServerResponse);
   // Lists the members in the leader's latest configuration.
   rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
+  // Hands leadership to the voting member id, or, if id is empty, to the
+  // one whose log is furthest along. Returns once it leads.
+  rpc TransferLeadership(TransferLeadershipRequest) returns (TransferLeadershipResponse);
 }
 
 message AddServerRequest {
@@ -48,6 +51,14 @@ message ListMembersRequest {}
 message ListMembersResponse {
   ResponseHeader header = 1;
   repeated Member members = 2;
+}
+
+message TransferLeadershipRequest {
+  string id = 1;
+}
+
+message TransferLeadershipResponse {
+  ResponseHeader header = 1;
 }
 
 message Member {

@@ -134,6 +134,12 @@ func (t *simTransport) InstallSnapshot(ctx context.Context, peer string, args *I
 	})
 }
 
+func (t *simTransport) TimeoutNow(ctx context.Context, peer string, args *TimeoutNowArgs) (*TimeoutNowReply, error) {
+	return deliver(ctx, t.net, t.from, peer, func(n *Node) (*TimeoutNowReply, error) {
+		return n.HandleTimeoutNow(args)
+	})
+}
+
 func (t *simTransport) AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error) {
 	if len(args.Entries) > 0 {
 		key := [2]string{t.from, peer}

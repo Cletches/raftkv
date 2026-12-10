@@ -6,6 +6,7 @@
 //	kvctl -config cluster.json members
 //	kvctl -config cluster.json add-server ID HOST:PORT
 //	kvctl -config cluster.json remove-server ID
+//	kvctl -config cluster.json transfer-leader [ID]
 //
 // The config file only needs to list one reachable node: kvctl follows
 // the leader from there, even to a node added after the file was written.
@@ -28,7 +29,7 @@ func main() {
 	timeout := flag.Duration("timeout", 10*time.Second, "give up after this long")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: kvctl [-config FILE] [-timeout D] put KEY VALUE | get KEY | delete KEY")
-		fmt.Fprintln(os.Stderr, "       kvctl [-config FILE] [-timeout D] members | add-server ID HOST:PORT | remove-server ID")
+		fmt.Fprintln(os.Stderr, "       kvctl [-config FILE] [-timeout D] members | add-server ID HOST:PORT | remove-server ID | transfer-leader [ID]")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -81,6 +82,15 @@ func main() {
 		}
 	case args[0] == "add-server" && len(args) == 3:
 		err = cl.AddServer(ctx, args[1], args[2])
+		if err == nil {
+			fmt.Println("OK")
+		}
+	case args[0] == "transfer-leader" && len(args) <= 2:
+		id := ""
+		if len(args) == 2 {
+			id = args[1]
+		}
+		err = cl.TransferLeadership(ctx, id)
 		if err == nil {
 			fmt.Println("OK")
 		}

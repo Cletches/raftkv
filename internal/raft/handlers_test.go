@@ -26,6 +26,10 @@ func (noTransport) InstallSnapshot(context.Context, string, *InstallSnapshotArgs
 	return nil, errUnreachable
 }
 
+func (noTransport) TimeoutNow(context.Context, string, *TimeoutNowArgs) (*TimeoutNowReply, error) {
+	return nil, errUnreachable
+}
+
 type failingStore struct{ memStable }
 
 var errDiskFull = errors.New("disk full")
@@ -310,6 +314,10 @@ func (h *hangingTransport) AppendEntries(ctx context.Context, _ string, _ *Appen
 }
 
 func (h *hangingTransport) InstallSnapshot(ctx context.Context, _ string, _ *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	return nil, h.hang(ctx)
+}
+
+func (h *hangingTransport) TimeoutNow(ctx context.Context, _ string, _ *TimeoutNowArgs) (*TimeoutNowReply, error) {
 	return nil, h.hang(ctx)
 }
 

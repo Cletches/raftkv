@@ -535,6 +535,102 @@ func (x *InstallSnapshotResponse) GetTerm() uint64 {
 	return 0
 }
 
+type TimeoutNowRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	LeaderId      string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TimeoutNowRequest) Reset() {
+	*x = TimeoutNowRequest{}
+	mi := &file_proto_raft_v1_raft_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TimeoutNowRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TimeoutNowRequest) ProtoMessage() {}
+
+func (x *TimeoutNowRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raft_v1_raft_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TimeoutNowRequest.ProtoReflect.Descriptor instead.
+func (*TimeoutNowRequest) Descriptor() ([]byte, []int) {
+	return file_proto_raft_v1_raft_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *TimeoutNowRequest) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *TimeoutNowRequest) GetLeaderId() string {
+	if x != nil {
+		return x.LeaderId
+	}
+	return ""
+}
+
+type TimeoutNowResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TimeoutNowResponse) Reset() {
+	*x = TimeoutNowResponse{}
+	mi := &file_proto_raft_v1_raft_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TimeoutNowResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TimeoutNowResponse) ProtoMessage() {}
+
+func (x *TimeoutNowResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raft_v1_raft_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TimeoutNowResponse.ProtoReflect.Descriptor instead.
+func (*TimeoutNowResponse) Descriptor() ([]byte, []int) {
+	return file_proto_raft_v1_raft_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *TimeoutNowResponse) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
 var File_proto_raft_v1_raft_proto protoreflect.FileDescriptor
 
 const file_proto_raft_v1_raft_proto_rawDesc = "" +
@@ -574,14 +670,21 @@ const file_proto_raft_v1_raft_proto_rawDesc = "" +
 	"membership\x18\x06 \x01(\fR\n" +
 	"membership\"-\n" +
 	"\x17InstallSnapshotResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x04R\x04term\"D\n" +
+	"\x11TimeoutNowRequest\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
+	"\tleader_id\x18\x02 \x01(\tR\bleaderId\"(\n" +
+	"\x12TimeoutNowResponse\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term*9\n" +
 	"\tEntryType\x12\x15\n" +
 	"\x11ENTRY_TYPE_NORMAL\x10\x00\x12\x15\n" +
-	"\x11ENTRY_TYPE_CONFIG\x10\x012\xf6\x01\n" +
+	"\x11ENTRY_TYPE_CONFIG\x10\x012\xbd\x02\n" +
 	"\x04Raft\x12H\n" +
 	"\vRequestVote\x12\x1b.raft.v1.RequestVoteRequest\x1a\x1c.raft.v1.RequestVoteResponse\x12N\n" +
 	"\rAppendEntries\x12\x1d.raft.v1.AppendEntriesRequest\x1a\x1e.raft.v1.AppendEntriesResponse\x12T\n" +
-	"\x0fInstallSnapshot\x12\x1f.raft.v1.InstallSnapshotRequest\x1a .raft.v1.InstallSnapshotResponseB/Z-github.com/Cletches/raftkv/gen/raft/v1;raftv1b\x06proto3"
+	"\x0fInstallSnapshot\x12\x1f.raft.v1.InstallSnapshotRequest\x1a .raft.v1.InstallSnapshotResponse\x12E\n" +
+	"\n" +
+	"TimeoutNow\x12\x1a.raft.v1.TimeoutNowRequest\x1a\x1b.raft.v1.TimeoutNowResponseB/Z-github.com/Cletches/raftkv/gen/raft/v1;raftv1b\x06proto3"
 
 var (
 	file_proto_raft_v1_raft_proto_rawDescOnce sync.Once
@@ -596,7 +699,7 @@ func file_proto_raft_v1_raft_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_raft_v1_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_raft_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_proto_raft_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_proto_raft_v1_raft_proto_goTypes = []any{
 	(EntryType)(0),                  // 0: raft.v1.EntryType
 	(*RequestVoteRequest)(nil),      // 1: raft.v1.RequestVoteRequest
@@ -606,6 +709,8 @@ var file_proto_raft_v1_raft_proto_goTypes = []any{
 	(*AppendEntriesResponse)(nil),   // 5: raft.v1.AppendEntriesResponse
 	(*InstallSnapshotRequest)(nil),  // 6: raft.v1.InstallSnapshotRequest
 	(*InstallSnapshotResponse)(nil), // 7: raft.v1.InstallSnapshotResponse
+	(*TimeoutNowRequest)(nil),       // 8: raft.v1.TimeoutNowRequest
+	(*TimeoutNowResponse)(nil),      // 9: raft.v1.TimeoutNowResponse
 }
 var file_proto_raft_v1_raft_proto_depIdxs = []int32{
 	0, // 0: raft.v1.LogEntry.type:type_name -> raft.v1.EntryType
@@ -613,11 +718,13 @@ var file_proto_raft_v1_raft_proto_depIdxs = []int32{
 	1, // 2: raft.v1.Raft.RequestVote:input_type -> raft.v1.RequestVoteRequest
 	4, // 3: raft.v1.Raft.AppendEntries:input_type -> raft.v1.AppendEntriesRequest
 	6, // 4: raft.v1.Raft.InstallSnapshot:input_type -> raft.v1.InstallSnapshotRequest
-	2, // 5: raft.v1.Raft.RequestVote:output_type -> raft.v1.RequestVoteResponse
-	5, // 6: raft.v1.Raft.AppendEntries:output_type -> raft.v1.AppendEntriesResponse
-	7, // 7: raft.v1.Raft.InstallSnapshot:output_type -> raft.v1.InstallSnapshotResponse
-	5, // [5:8] is the sub-list for method output_type
-	2, // [2:5] is the sub-list for method input_type
+	8, // 5: raft.v1.Raft.TimeoutNow:input_type -> raft.v1.TimeoutNowRequest
+	2, // 6: raft.v1.Raft.RequestVote:output_type -> raft.v1.RequestVoteResponse
+	5, // 7: raft.v1.Raft.AppendEntries:output_type -> raft.v1.AppendEntriesResponse
+	7, // 8: raft.v1.Raft.InstallSnapshot:output_type -> raft.v1.InstallSnapshotResponse
+	9, // 9: raft.v1.Raft.TimeoutNow:output_type -> raft.v1.TimeoutNowResponse
+	6, // [6:10] is the sub-list for method output_type
+	2, // [2:6] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name
 	2, // [2:2] is the sub-list for extension extendee
 	0, // [0:2] is the sub-list for field type_name
@@ -634,7 +741,7 @@ func file_proto_raft_v1_raft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_raft_v1_raft_proto_rawDesc), len(file_proto_raft_v1_raft_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
