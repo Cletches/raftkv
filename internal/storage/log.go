@@ -299,12 +299,9 @@ func (s *FileLogStore) Compact(through uint64) error {
 		tmp.Close()
 		return fmt.Errorf("storage: rename compacted log: %w", err)
 	}
-	if err := syncDir(dir); err != nil {
-		tmp.Close()
-		return err
-	}
-	// The renamed file is the log now. Keep using the handle we wrote it
-	// with; the old file is gone once its handle closes.
+	// The renamed file is the log now, whether or not the directory sync
+	// below succeeds. Keep using the handle we wrote it with; the old file
+	// is gone once its handle closes.
 	s.f.Close()
 	s.f = tmp
 	kept := s.offsets[through+1-s.first:]
@@ -315,7 +312,7 @@ func (s *FileLogStore) Compact(through uint64) error {
 	s.offsets = offsets
 	s.size -= start
 	s.first = through + 1
-	return nil
+	return syncDir(dir)
 }
 
 // Close closes the file.

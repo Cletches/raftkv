@@ -178,6 +178,7 @@ func TestPreVoteStopsDisruptiveFollower(t *testing.T) {
 	leader := c.checkOneLeader()
 	term := c.term(leader)
 	f := c.without(leader)[0]
+	c.waitKnowsLeader(f, leader)
 	c.cutLink(leader, f)
 
 	time.Sleep(5 * DefaultElectionTimeoutMax)
@@ -198,6 +199,7 @@ func TestRejoiningNodeDoesNotDisrupt(t *testing.T) {
 	leader := c.checkOneLeader()
 	term := c.term(leader)
 	f := c.without(leader)[0]
+	c.waitKnowsLeader(f, leader)
 
 	c.disconnect(f)
 	time.Sleep(5 * DefaultElectionTimeoutMax)
@@ -251,4 +253,15 @@ func TestCheckQuorumLeaderStepsDown(t *testing.T) {
 			t.Fatalf("with check-quorum off, cut-off leader %s is %s, want still leader", old, state)
 		}
 	})
+}
+
+// waitKnowsLeader waits until id has heard from leader, and so is in its
+// term. checkOneLeader returns as soon as a leader has won, which it can
+// do without id's vote, before id hears of it.
+func (c *cluster) waitKnowsLeader(id, leader string) {
+	c.t.Helper()
+	waitFor(c.t, DefaultElectionTimeoutMax, func() bool {
+		_, _, l := c.node(id).Status()
+		return l == leader
+	}, "%s never heard from leader %s", id, leader)
 }

@@ -183,7 +183,8 @@ func TestNoLeaderWhenNoSideHasMajority(t *testing.T) {
 	c.checkOneLeader()
 }
 
-// chaosSeedsEnv sets how many seeds TestElectionSafetyUnderChaos runs.
+// chaosSeedsEnv sets how many seeds TestElectionSafetyUnderChaos and
+// TestReplicationUnderChaos run.
 // An environment variable rather than a flag, so `go test ./...` still
 // works: a custom flag would be rejected by packages that don't define it.
 const chaosSeedsEnv = "RAFT_CHAOS_SEEDS"
@@ -209,20 +210,26 @@ func TestElectionSafetyUnderChaos(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
-	seeds := defaultChaosSeeds
-	if v := os.Getenv(chaosSeedsEnv); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			t.Fatalf("%s=%q, want a positive integer", chaosSeedsEnv, v)
-		}
-		seeds = n
-	}
-	for seed := int64(1); seed <= int64(seeds); seed++ {
+	for seed := int64(1); seed <= int64(chaosSeeds(t, defaultChaosSeeds)); seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
 			runElectionChaos(t, seed)
 		})
 	}
+}
+
+// chaosSeeds is how many seeds a chaos test runs: RAFT_CHAOS_SEEDS if
+// set, else def.
+func chaosSeeds(t *testing.T, def int) int {
+	v := os.Getenv(chaosSeedsEnv)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		t.Fatalf("%s=%q, want a positive integer", chaosSeedsEnv, v)
+	}
+	return n
 }
 
 func runElectionChaos(t *testing.T, seed int64) {

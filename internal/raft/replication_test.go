@@ -283,26 +283,34 @@ func TestRestartReplaysLog(t *testing.T) {
 // Proposals keep flowing through message loss, delay, partitions, and
 // crashes. The harness fails the test on any Election Safety or State
 // Machine Safety violation; at the end every node must agree on the log.
+//
+// By default it runs seed 15 only; RAFT_CHAOS_SEEDS=n runs seeds 15 to
+// 15+n-1, each a subtest that can be rerun on its own:
+//
+//	RAFT_CHAOS_SEEDS=100 go test -race -run TestReplicationUnderChaos ./internal/raft/
+//	go test -race -run 'TestReplicationUnderChaos/snapshots/seed=42$' ./internal/raft/
 func TestReplicationUnderChaos(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
-	t.Run("full log", func(t *testing.T) {
-		t.Parallel()
-		runReplicationChaos(t, nil)
-	})
-	// Snapshots every 20 entries, while followers fall behind, restart,
-	// and are sent snapshots mid-chaos.
-	t.Run("snapshots", func(t *testing.T) {
-		t.Parallel()
-		runReplicationChaos(t, smallSnapshots(20))
-	})
+	for seed := int64(15); seed < 15+int64(chaosSeeds(t, 1)); seed++ {
+		t.Run(fmt.Sprintf("full log/seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
+			runReplicationChaos(t, seed, nil)
+		})
+		// Snapshots every 20 entries, while followers fall behind,
+		// restart, and are sent snapshots mid-chaos.
+		t.Run(fmt.Sprintf("snapshots/seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
+			runReplicationChaos(t, seed, smallSnapshots(20))
+		})
+	}
 }
 
-func runReplicationChaos(t *testing.T, tune func(*Config)) {
-	c := newClusterWith(t, 5, 15, tune)
+func runReplicationChaos(t *testing.T, seed int64, tune func(*Config)) {
+	c := newClusterWith(t, 5, seed, tune)
 	c.net.setUnreliable(0.1, 20*time.Millisecond)
-	rng := rand.New(rand.NewSource(15))
+	rng := rand.New(rand.NewSource(seed))
 
 	stop := make(chan struct{})
 	done := make(chan struct{})

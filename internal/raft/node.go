@@ -87,23 +87,23 @@ type Node struct {
 
 	// Snapshot state (DESIGN.md, Snapshots). pendingRestore is a snapshot
 	// installed from the leader that the apply goroutine has yet to hand
-	// to the state machine. sendingSnapshot holds, per peer, the cancel
-	// function of an InstallSnapshot in flight (leader only), so
+	// to the state machine. sendingSnapshot holds, per peer, the
+	// InstallSnapshot send in flight (leader only), so
 	// heartbeats don't start a second copy. wholeSnapshots marks the
 	// peers that only take snapshots whole (leader only). incoming is a
 	// snapshot being received in pieces (follower).
 	pendingRestore  *Snapshot
-	sendingSnapshot map[string]context.CancelFunc
+	sendingSnapshot map[string]*inFlight
 	wholeSnapshots  map[string]bool
 	// snapshotRetryAt is when a peer whose snapshot send failed may be
 	// sent one again (leader only).
 	snapshotRetryAt map[string]time.Time
 	incoming        *incomingSnapshot
-	// appendInFlight holds, per peer, the cancel function of an
-	// AppendEntries carrying entries that is still in flight (leader
+	// appendInFlight holds, per peer, the AppendEntries carrying entries
+	// that is still in flight (leader
 	// only). Until it returns, heartbeats to that peer go without entries,
 	// so a slow transfer is not resent on every heartbeat.
-	appendInFlight map[string]context.CancelFunc
+	appendInFlight map[string]*inFlight
 
 	// Leadership transfer (leader only, DESIGN.md, Leadership transfer).
 	// transferTarget is the node being handed leadership, or "" when no
@@ -663,10 +663,10 @@ func (n *Node) becomeLeaderLocked() {
 	for _, p := range n.peers {
 		n.lastAck[p] = now
 	}
-	n.sendingSnapshot = make(map[string]context.CancelFunc, len(n.peers))
+	n.sendingSnapshot = make(map[string]*inFlight, len(n.peers))
 	n.wholeSnapshots = make(map[string]bool, len(n.peers))
 	n.snapshotRetryAt = make(map[string]time.Time, len(n.peers))
-	n.appendInFlight = make(map[string]context.CancelFunc, len(n.peers))
+	n.appendInFlight = make(map[string]*inFlight, len(n.peers))
 
 	// A no-op in the new term lets entries from earlier terms commit
 	// without waiting for a client write (DESIGN.md, leader rule 5).
@@ -750,12 +750,8 @@ func (n *Node) replicateLocked(peer string) {
 	}
 	reachable := time.Since(n.lastAck[peer]) < n.cfg.ElectionTimeoutMax
 	if !reachable {
-		if cancel := n.appendInFlight[peer]; cancel != nil {
-			cancel()
-		}
-		if cancel := n.sendingSnapshot[peer]; cancel != nil {
-			cancel()
-		}
+		n.appendInFlight[peer].stop()
+		n.sendingSnapshot[peer].stop()
 	}
 	heartbeatOnly := !reachable || n.appendInFlight[peer] != nil
 	base := n.log[0].Index
@@ -801,11 +797,13 @@ func (n *Node) replicateLocked(peer string) {
 		timeout = n.transferTimeoutLocked(size)
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, timeout)
+	var f *inFlight // only sends with entries are tracked
 	if len(args.Entries) > 0 {
-		n.appendInFlight[peer] = cancel
+		f = &inFlight{cancel}
+		n.appendInFlight[peer] = f
 	}
 	n.wg.Add(1)
-	go n.sendAppend(ctx, cancel, peer, args, n.readSeq)
+	go n.sendAppend(ctx, cancel, f, peer, args, n.readSeq)
 }
 
 // transferTimeoutLocked is how long an RPC carrying size bytes may take:
@@ -818,15 +816,16 @@ func (n *Node) transferTimeoutLocked(size int) time.Duration {
 
 // sendAppend sends args to peer and handles the reply. readSeq is the
 // node's readSeq when args was built; an answer in this term confirms
-// leadership for every read registered at or before it.
-func (n *Node) sendAppend(ctx context.Context, cancel context.CancelFunc, peer string, args *AppendEntriesArgs, readSeq uint64) {
+// leadership for every read registered at or before it. f is its entry
+// in appendInFlight, or nil if it carries no entries.
+func (n *Node) sendAppend(ctx context.Context, cancel context.CancelFunc, f *inFlight, peer string, args *AppendEntriesArgs, readSeq uint64) {
 	defer n.wg.Done()
 	defer cancel()
 	reply, err := n.cfg.Transport.AppendEntries(ctx, peer, args)
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if len(args.Entries) > 0 && n.state == Leader && n.currentTerm == args.Term {
+	if f != nil && n.appendInFlight[peer] == f {
 		delete(n.appendInFlight, peer)
 	}
 	if n.stopped || err != nil {
@@ -888,13 +887,29 @@ func (n *Node) sendSnapshotLocked(peer string) {
 	// The timeout depends on the snapshot's size, known only once it is
 	// read; replicateLocked can cancel through this context before then.
 	ctx, cancel := context.WithCancel(n.ctx)
-	n.sendingSnapshot[peer] = cancel
+	f := &inFlight{cancel}
+	n.sendingSnapshot[peer] = f
 	n.wg.Add(1)
 	chunk := uint64(n.cfg.SnapshotChunkSize)
 	if n.wholeSnapshots[peer] {
 		chunk = 0 // all of it
 	}
-	go n.sendSnapshot(ctx, cancel, peer, n.currentTerm, chunk, n.readSeq)
+	go n.sendSnapshot(ctx, f, peer, n.currentTerm, chunk, n.readSeq)
+}
+
+// inFlight is an RPC to a peer that is still running: an entry in
+// appendInFlight or sendingSnapshot. Each send has its own, so the
+// goroutine running it clears only its own entry, not one a later send
+// to the same peer made after this one was cancelled.
+type inFlight struct {
+	cancel context.CancelFunc
+}
+
+// stop cancels the RPC, if there is one.
+func (f *inFlight) stop() {
+	if f != nil {
+		f.cancel()
+	}
 }
 
 // snapshotRetryInterval is how long a leader waits before sending a
@@ -909,9 +924,9 @@ var errSnapshotSendStopped = errors.New("raft: snapshot send stopped")
 // snapshot is stored is committed state, so a newer one than the caller
 // saw is just as good. Pieces are read from the store one at a time, so a
 // store that streams never holds the whole snapshot in memory.
-func (n *Node) sendSnapshot(ctx context.Context, cancel context.CancelFunc, peer string, term, chunk, readSeq uint64) {
+func (n *Node) sendSnapshot(ctx context.Context, f *inFlight, peer string, term, chunk, readSeq uint64) {
 	defer n.wg.Done()
-	defer cancel()
+	defer f.cancel()
 	snap, r, err := openSnapshot(n.cfg.Snapshots)
 	if err == nil && r == nil {
 		err = errors.New("raft: no snapshot to send")
@@ -924,7 +939,9 @@ func (n *Node) sendSnapshot(ctx context.Context, cancel context.CancelFunc, peer
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.currentTerm == term && n.state == Leader {
+	// A send cancelled because peer left, or from an earlier leadership,
+	// is no longer the entry; it must not touch a later send's state.
+	if n.sendingSnapshot[peer] == f {
 		delete(n.sendingSnapshot, peer)
 		switch {
 		case errors.Is(err, ErrSnapshotChunksUnsupported):

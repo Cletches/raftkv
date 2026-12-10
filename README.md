@@ -52,7 +52,7 @@ docker compose --profile join down -v     # stop and delete the data
 
 ## Run it without Docker
 
-Needs Go 1.24 or later. From a clone of this repo:
+Needs Go 1.26 or later; the `go` command fetches Go 1.27.5, the toolchain `go.mod` names, if you have an older one. From a clone of this repo:
 
 ```sh
 go build -o bin/ ./cmd/...
@@ -199,7 +199,7 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
   - Over gRPC: a 6 MiB snapshot reaches a follower in pieces, and a node older than v1.8 gets whole snapshots.
 
   Breaking each rule on purpose fails a test. Checked by hand: a follower caught up from a 286 MB snapshot, beyond the old 256 MiB limit, within 2 seconds on loopback.
-- **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. Even seeds snapshot every 3 entries. `TestReplicationUnderChaos` does the same while writes are in flight and nodes restart, once with the full log and once with snapshots every 20 entries.
+- **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. Even seeds snapshot every 3 entries. `TestReplicationUnderChaos` does the same while writes are in flight and nodes restart, once with the full log and once with snapshots every 20 entries; it runs one seed by default and takes `RAFT_CHAOS_SEEDS` too. The hardening pass ran them over 300 and 100 seeds.
 - **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose). It runs twice: with the full log, and with snapshots every 25 entries.
 - **Storage.** Round trips and corruption detection for the state, log and snapshot files; compacting the log, and reopening it afterwards; recovery from a torn write at the end of the log.
 - **Fuzzing.** The state, snapshot, log and membership decoders, reading a snapshot file in pieces (which must accept exactly what reading it whole accepts), the KV snapshot decoder, and the apply path get arbitrary bytes. They must reject bad input cleanly or accept it exactly: what decodes must re-encode to something that decodes the same, and a log must scan the same way after its torn tail is cut.
