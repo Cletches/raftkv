@@ -379,6 +379,8 @@ func TestConfigValidation(t *testing.T) {
 		"empty peer":            func(c *Config) { c.Peers = []string{"a", "b", ""} },
 		"negative timeout":      func(c *Config) { c.ElectionTimeoutMin = -time.Millisecond },
 		"negative append batch": func(c *Config) { c.MaxEntriesPerAppend = -1 },
+		"negative append bytes": func(c *Config) { c.MaxAppendBytes = -1 },
+		"negative chunk size":   func(c *Config) { c.SnapshotChunkSize = -1 },
 		"rpc timeout too slow":  func(c *Config) { c.RPCTimeout = DefaultElectionTimeoutMin },
 		"heartbeat too slow":    func(c *Config) { c.HeartbeatInterval = DefaultElectionTimeoutMin },
 		"timeout range flipped": func(c *Config) {

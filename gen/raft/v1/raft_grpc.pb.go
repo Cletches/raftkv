@@ -19,10 +19,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Raft_RequestVote_FullMethodName     = "/raft.v1.Raft/RequestVote"
-	Raft_AppendEntries_FullMethodName   = "/raft.v1.Raft/AppendEntries"
-	Raft_InstallSnapshot_FullMethodName = "/raft.v1.Raft/InstallSnapshot"
-	Raft_TimeoutNow_FullMethodName      = "/raft.v1.Raft/TimeoutNow"
+	Raft_RequestVote_FullMethodName          = "/raft.v1.Raft/RequestVote"
+	Raft_AppendEntries_FullMethodName        = "/raft.v1.Raft/AppendEntries"
+	Raft_InstallSnapshot_FullMethodName      = "/raft.v1.Raft/InstallSnapshot"
+	Raft_InstallSnapshotChunk_FullMethodName = "/raft.v1.Raft/InstallSnapshotChunk"
+	Raft_TimeoutNow_FullMethodName           = "/raft.v1.Raft/TimeoutNow"
 )
 
 // RaftClient is the client API for Raft service.
@@ -35,9 +36,13 @@ type RaftClient interface {
 	RequestVote(ctx context.Context, in *RequestVoteRequest, opts ...grpc.CallOption) (*RequestVoteResponse, error)
 	AppendEntries(ctx context.Context, in *AppendEntriesRequest, opts ...grpc.CallOption) (*AppendEntriesResponse, error)
 	// Sent instead of AppendEntries when a follower needs entries the leader
-	// has compacted into its snapshot. The whole snapshot goes in one
-	// message; see DESIGN.md, Snapshots.
+	// has compacted into its snapshot, if the whole snapshot fits in one
+	// message. offset, size and more are ignored. See DESIGN.md, Snapshots.
 	InstallSnapshot(ctx context.Context, in *InstallSnapshotRequest, opts ...grpc.CallOption) (*InstallSnapshotResponse, error)
+	// One piece of a snapshot too large for one message, from offset, with
+	// more set on every piece but the last. Pieces go in order. Servers
+	// older than v1.8 don't implement it.
+	InstallSnapshotChunk(ctx context.Context, in *InstallSnapshotRequest, opts ...grpc.CallOption) (*InstallSnapshotResponse, error)
 	// Sent by a leader handing over leadership: the receiver starts an
 	// election at once, skipping PreVote. See DESIGN.md, Leadership transfer.
 	TimeoutNow(ctx context.Context, in *TimeoutNowRequest, opts ...grpc.CallOption) (*TimeoutNowResponse, error)
@@ -81,6 +86,16 @@ func (c *raftClient) InstallSnapshot(ctx context.Context, in *InstallSnapshotReq
 	return out, nil
 }
 
+func (c *raftClient) InstallSnapshotChunk(ctx context.Context, in *InstallSnapshotRequest, opts ...grpc.CallOption) (*InstallSnapshotResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(InstallSnapshotResponse)
+	err := c.cc.Invoke(ctx, Raft_InstallSnapshotChunk_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *raftClient) TimeoutNow(ctx context.Context, in *TimeoutNowRequest, opts ...grpc.CallOption) (*TimeoutNowResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(TimeoutNowResponse)
@@ -101,9 +116,13 @@ type RaftServer interface {
 	RequestVote(context.Context, *RequestVoteRequest) (*RequestVoteResponse, error)
 	AppendEntries(context.Context, *AppendEntriesRequest) (*AppendEntriesResponse, error)
 	// Sent instead of AppendEntries when a follower needs entries the leader
-	// has compacted into its snapshot. The whole snapshot goes in one
-	// message; see DESIGN.md, Snapshots.
+	// has compacted into its snapshot, if the whole snapshot fits in one
+	// message. offset, size and more are ignored. See DESIGN.md, Snapshots.
 	InstallSnapshot(context.Context, *InstallSnapshotRequest) (*InstallSnapshotResponse, error)
+	// One piece of a snapshot too large for one message, from offset, with
+	// more set on every piece but the last. Pieces go in order. Servers
+	// older than v1.8 don't implement it.
+	InstallSnapshotChunk(context.Context, *InstallSnapshotRequest) (*InstallSnapshotResponse, error)
 	// Sent by a leader handing over leadership: the receiver starts an
 	// election at once, skipping PreVote. See DESIGN.md, Leadership transfer.
 	TimeoutNow(context.Context, *TimeoutNowRequest) (*TimeoutNowResponse, error)
@@ -125,6 +144,9 @@ func (UnimplementedRaftServer) AppendEntries(context.Context, *AppendEntriesRequ
 }
 func (UnimplementedRaftServer) InstallSnapshot(context.Context, *InstallSnapshotRequest) (*InstallSnapshotResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method InstallSnapshot not implemented")
+}
+func (UnimplementedRaftServer) InstallSnapshotChunk(context.Context, *InstallSnapshotRequest) (*InstallSnapshotResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method InstallSnapshotChunk not implemented")
 }
 func (UnimplementedRaftServer) TimeoutNow(context.Context, *TimeoutNowRequest) (*TimeoutNowResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method TimeoutNow not implemented")
@@ -204,6 +226,24 @@ func _Raft_InstallSnapshot_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Raft_InstallSnapshotChunk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InstallSnapshotRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftServer).InstallSnapshotChunk(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Raft_InstallSnapshotChunk_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftServer).InstallSnapshotChunk(ctx, req.(*InstallSnapshotRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Raft_TimeoutNow_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(TimeoutNowRequest)
 	if err := dec(in); err != nil {
@@ -240,6 +280,10 @@ var Raft_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "InstallSnapshot",
 			Handler:    _Raft_InstallSnapshot_Handler,
+		},
+		{
+			MethodName: "InstallSnapshotChunk",
+			Handler:    _Raft_InstallSnapshotChunk_Handler,
 		},
 		{
 			MethodName: "TimeoutNow",

@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,11 +15,32 @@ func snapshotEvery(n uint64) func(*raft.Config) {
 	return func(cfg *raft.Config) { cfg.SnapshotThreshold = n }
 }
 
+// pieceCounter counts the snapshot pieces each node is sent.
+type pieceCounter struct {
+	raft.Transport
+	mu     *sync.Mutex
+	pieces map[string]int
+}
+
+func (p *pieceCounter) InstallSnapshot(ctx context.Context, peer string, args *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error) {
+	if args.Offset > 0 || args.More {
+		p.mu.Lock()
+		p.pieces[peer]++
+		p.mu.Unlock()
+	}
+	return p.Transport.InstallSnapshot(ctx, peer, args)
+}
+
 // A node that was down while the others wrote far past their snapshots
 // catches up over gRPC through InstallSnapshot. One value is 6 MiB, so the
-// snapshot is larger than gRPC's default 4 MiB message limit.
+// snapshot is larger than the 4 MiB SnapshotChunkSize and goes in pieces,
+// written to the follower's disk as they arrive.
 func TestLaggingNodeCatchesUpBySnapshot(t *testing.T) {
-	c := startClusterTuned(t, 5, nil, snapshotEvery(10))
+	var mu sync.Mutex
+	pieces := map[string]int{}
+	c := startClusterTuned(t, 5, func(_ string, inner raft.Transport) raft.Transport {
+		return &pieceCounter{Transport: inner, mu: &mu, pieces: pieces}
+	}, snapshotEvery(10))
 	cl := c.client()
 	if err := cl.Put(ctx(t, 10*time.Second), "first", []byte("1")); err != nil {
 		t.Fatal(err)
@@ -53,6 +76,11 @@ func TestLaggingNodeCatchesUpBySnapshot(t *testing.T) {
 		"%s to hold all 32 keys (it has %d)", lagging, n.KV.Len())
 	if snap := c.storedSnapshot(lagging); len(snap.Data) < len(big) {
 		t.Fatalf("%s's snapshot is %d bytes; it should hold the 6 MiB value", lagging, len(snap.Data))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pieces[lagging] < 2 {
+		t.Fatalf("%s was sent %d snapshot pieces; a 6 MiB snapshot needs at least 2", lagging, pieces[lagging])
 	}
 }
 

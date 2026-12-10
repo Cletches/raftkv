@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -52,6 +53,44 @@ func FuzzDecodeSnapshot(f *testing.F) {
 		again, err := decodeSnapshot(encodeSnapshot(snap))
 		if err != nil || !reflect.DeepEqual(again, snap) {
 			t.Fatalf("decoded %+v, which round-trips to %+v, %v", snap, again, err)
+		}
+	})
+}
+
+// OpenSnapshot reads a file in pieces; it must accept exactly the files
+// LoadSnapshot accepts, and read the same snapshot from them.
+func FuzzOpenSnapshot(f *testing.F) {
+	f.Add(encodeSnapshot(raft.Snapshot{}))
+	f.Add(encodeSnapshot(raft.Snapshot{Index: 12, Term: 3, Data: []byte("state")}))
+	f.Add(encodeSnapshot(raft.Snapshot{Index: 12, Term: 3, Data: []byte("state"),
+		Membership: raft.Membership{{ID: "n1", Addr: "h:1", Voter: true}, {ID: "n2"}}}))
+	path := filepath.Join(f.TempDir(), "snap")
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s := NewFileSnapshotStore(path)
+		whole, wholeErr := s.LoadSnapshot()
+		meta, r, err := s.OpenSnapshot()
+		if (err != nil) != (wholeErr != nil) {
+			t.Fatalf("LoadSnapshot error %v, but OpenSnapshot error %v", wholeErr, err)
+		}
+		if err != nil {
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("error %v is not ErrCorrupt", err)
+			}
+			return
+		}
+		defer r.Close()
+		got, err := io.ReadAll(io.NewSectionReader(r, 0, int64(r.Size())))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) > 0 {
+			meta.Data = got
+		}
+		if !reflect.DeepEqual(meta, whole) {
+			t.Fatalf("OpenSnapshot read %+v, LoadSnapshot %+v", meta, whole)
 		}
 	})
 }

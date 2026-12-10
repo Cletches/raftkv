@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"slices"
 	"sync"
@@ -88,9 +89,16 @@ type Node struct {
 	// installed from the leader that the apply goroutine has yet to hand
 	// to the state machine. sendingSnapshot holds, per peer, the cancel
 	// function of an InstallSnapshot in flight (leader only), so
-	// heartbeats don't start a second copy.
+	// heartbeats don't start a second copy. wholeSnapshots marks the
+	// peers that only take snapshots whole (leader only). incoming is a
+	// snapshot being received in pieces (follower).
 	pendingRestore  *Snapshot
 	sendingSnapshot map[string]context.CancelFunc
+	wholeSnapshots  map[string]bool
+	// snapshotRetryAt is when a peer whose snapshot send failed may be
+	// sent one again (leader only).
+	snapshotRetryAt map[string]time.Time
+	incoming        *incomingSnapshot
 	// appendInFlight holds, per peer, the cancel function of an
 	// AppendEntries carrying entries that is still in flight (leader
 	// only). Until it returns, heartbeats to that peer go without entries,
@@ -274,6 +282,7 @@ func (n *Node) Stop() {
 	n.stopped = true
 	close(n.stopCh)
 	n.cancel()
+	n.dropIncomingLocked()
 	n.endLeadershipLocked(ErrStopped)
 	n.mu.Unlock()
 	n.wg.Wait()
@@ -655,6 +664,8 @@ func (n *Node) becomeLeaderLocked() {
 		n.lastAck[p] = now
 	}
 	n.sendingSnapshot = make(map[string]context.CancelFunc, len(n.peers))
+	n.wholeSnapshots = make(map[string]bool, len(n.peers))
+	n.snapshotRetryAt = make(map[string]time.Time, len(n.peers))
 	n.appendInFlight = make(map[string]context.CancelFunc, len(n.peers))
 
 	// A no-op in the new term lets entries from earlier terms commit
@@ -762,6 +773,16 @@ func (n *Node) replicateLocked(peer string) {
 	if heartbeatOnly {
 		end = next
 	}
+	// Cap the batch's bytes too, so it stays far below the transport's
+	// message limit however large the entries are. The first entry
+	// always goes, so even one larger than the cap gets through.
+	for i, bytes := next, 0; i < end; i++ {
+		bytes += len(n.log[i-base].Command)
+		if bytes > n.cfg.MaxAppendBytes && i > next {
+			end = i
+			break
+		}
+	}
 	args := &AppendEntriesArgs{
 		Term:         n.currentTerm,
 		LeaderID:     n.cfg.ID,
@@ -861,7 +882,7 @@ func (n *Node) sendAppend(ctx context.Context, cancel context.CancelFunc, peer s
 // sendSnapshotLocked starts sending the latest snapshot to peer, unless a
 // send is already in flight.
 func (n *Node) sendSnapshotLocked(peer string) {
-	if n.sendingSnapshot[peer] != nil {
+	if n.sendingSnapshot[peer] != nil || time.Now().Before(n.snapshotRetryAt[peer]) {
 		return
 	}
 	// The timeout depends on the snapshot's size, known only once it is
@@ -869,40 +890,62 @@ func (n *Node) sendSnapshotLocked(peer string) {
 	ctx, cancel := context.WithCancel(n.ctx)
 	n.sendingSnapshot[peer] = cancel
 	n.wg.Add(1)
-	go n.sendSnapshot(ctx, cancel, peer, &InstallSnapshotArgs{Term: n.currentTerm, LeaderID: n.cfg.ID}, n.readSeq)
+	chunk := uint64(n.cfg.SnapshotChunkSize)
+	if n.wholeSnapshots[peer] {
+		chunk = 0 // all of it
+	}
+	go n.sendSnapshot(ctx, cancel, peer, n.currentTerm, chunk, n.readSeq)
 }
 
-// sendSnapshot reads the latest snapshot from the store and sends it to
-// peer. It reads without the lock: whatever snapshot is stored is
-// committed state, so a newer one than the caller saw is just as good.
-func (n *Node) sendSnapshot(ctx context.Context, cancel context.CancelFunc, peer string, args *InstallSnapshotArgs, readSeq uint64) {
+// snapshotRetryInterval is how long a leader waits before sending a
+// snapshot again to a peer after a failed send.
+const snapshotRetryInterval = time.Second
+
+// errSnapshotSendStopped ends a snapshot send whose leadership is over.
+var errSnapshotSendStopped = errors.New("raft: snapshot send stopped")
+
+// sendSnapshot sends the latest snapshot to peer, chunk bytes of data per
+// RPC (0: all in one). It reads the store without the lock: whatever
+// snapshot is stored is committed state, so a newer one than the caller
+// saw is just as good. Pieces are read from the store one at a time, so a
+// store that streams never holds the whole snapshot in memory.
+func (n *Node) sendSnapshot(ctx context.Context, cancel context.CancelFunc, peer string, term, chunk, readSeq uint64) {
 	defer n.wg.Done()
 	defer cancel()
-	snap, err := n.cfg.Snapshots.LoadSnapshot()
+	snap, r, err := openSnapshot(n.cfg.Snapshots)
+	if err == nil && r == nil {
+		err = errors.New("raft: no snapshot to send")
+	}
 	var reply *InstallSnapshotReply
 	if err == nil {
-		args.Snapshot = snap
-		n.mu.Lock()
-		timeout := n.transferTimeoutLocked(len(snap.Data))
-		n.mu.Unlock()
-		rctx, rcancel := context.WithTimeout(ctx, timeout)
-		reply, err = n.cfg.Transport.InstallSnapshot(rctx, peer, args)
-		rcancel()
+		defer r.Close()
+		reply, err = n.sendSnapshotPieces(ctx, peer, term, chunk, snap, r)
 	}
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.currentTerm == args.Term && n.state == Leader {
+	if n.currentTerm == term && n.state == Leader {
 		delete(n.sendingSnapshot, peer)
+		switch {
+		case errors.Is(err, ErrSnapshotChunksUnsupported):
+			n.wholeSnapshots[peer] = true // the next heartbeat retries, whole
+		case err != nil && !errors.Is(err, errSnapshotSendStopped):
+			// Each try reads the whole snapshot from disk: don't let a
+			// peer that keeps failing cost one every heartbeat.
+			n.snapshotRetryAt[peer] = time.Now().Add(snapshotRetryInterval)
+		}
 	}
 	if n.stopped || err != nil {
+		if err != nil && !errors.Is(err, errSnapshotSendStopped) && ctx.Err() == nil {
+			n.logf("send snapshot at %d to %s: %v", snap.Index, peer, err)
+		}
 		return // the next heartbeat retries
 	}
 	if reply.Term > n.currentTerm {
 		n.stepDownLocked(reply.Term)
 		return
 	}
-	if n.state != Leader || n.currentTerm != args.Term || !n.isPeerLocked(peer) {
+	if n.state != Leader || n.currentTerm != term || !n.isPeerLocked(peer) {
 		return
 	}
 	// As with AppendEntries, any answer in our term confirms leadership.
@@ -925,6 +968,45 @@ func (n *Node) sendSnapshot(ctx context.Context, cancel context.CancelFunc, peer
 	}
 	if n.nextIndex[peer] <= n.lastLogIndexLocked() && n.appendInFlight[peer] == nil {
 		n.replicateLocked(peer)
+	}
+}
+
+// sendSnapshotPieces sends snap's data from r to peer in order, chunk
+// bytes per RPC, and returns the reply to the last piece, or to the first
+// from a later term, which the caller steps down for. The end of this
+// leadership stops the send too.
+func (n *Node) sendSnapshotPieces(ctx context.Context, peer string, term, chunk uint64, snap Snapshot, r SnapshotReader) (*InstallSnapshotReply, error) {
+	size := r.Size()
+	if chunk == 0 {
+		chunk = max(size, 1)
+	}
+	for off := uint64(0); ; {
+		end := min(size, off+chunk)
+		buf := make([]byte, end-off)
+		if _, err := r.ReadAt(buf, int64(off)); err != nil && !(errors.Is(err, io.EOF) && end == size) {
+			return nil, fmt.Errorf("read snapshot: %w", err)
+		}
+		args := &InstallSnapshotArgs{Term: term, LeaderID: n.cfg.ID, Snapshot: snap, More: end < size}
+		args.Snapshot.Data = buf
+		if args.More || off > 0 {
+			args.Offset, args.Size = off, size
+		}
+		n.mu.Lock()
+		timeout := n.transferTimeoutLocked(len(buf))
+		n.mu.Unlock()
+		rctx, rcancel := context.WithTimeout(ctx, timeout)
+		reply, err := n.cfg.Transport.InstallSnapshot(rctx, peer, args)
+		rcancel()
+		if err != nil || !args.More || reply.Term > term {
+			return reply, err
+		}
+		n.mu.Lock()
+		over := n.stopped || n.state != Leader || n.currentTerm != term
+		n.mu.Unlock()
+		if over {
+			return nil, errSnapshotSendStopped
+		}
+		off = end
 	}
 }
 
@@ -1242,15 +1324,56 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) (*InstallSnapsho
 	n.lastLeaderContact = time.Now()
 	n.preVoteRound++
 
+	reply := &InstallSnapshotReply{Term: n.currentTerm}
 	snap := args.Snapshot
 	if snap.Index <= n.commitIndex {
 		// We already hold everything it covers, committed. Installing it
 		// would move the state machine backwards.
-		return &InstallSnapshotReply{Term: n.currentTerm}, nil
+		n.dropIncomingLocked()
+		return reply, nil
 	}
-	// Durable first: once the log is cut, the snapshot is the only record.
-	if err := n.cfg.Snapshots.SaveSnapshot(snap); err != nil {
+	whole := args.Offset == 0 && !args.More
+	size := args.Size
+	if whole && size == 0 {
+		size = uint64(len(snap.Data))
+	}
+	if args.Offset == 0 {
+		n.dropIncomingLocked()
+		w, err := createSnapshot(n.cfg.Snapshots, snap, size)
+		if err != nil {
+			return nil, err
+		}
+		n.incoming = &incomingSnapshot{index: snap.Index, term: snap.Term, size: size, w: w}
+	}
+	in := n.incoming
+	if in == nil || in.index != snap.Index || in.term != snap.Term || in.size != size || in.next != args.Offset {
+		return nil, ErrSnapshotOutOfOrder
+	}
+	if _, err := in.w.Write(snap.Data); err != nil {
+		n.dropIncomingLocked()
 		return nil, err
+	}
+	in.next += uint64(len(snap.Data))
+	if args.More {
+		return reply, nil
+	}
+	// The last piece. Durable first: once the log is cut, the snapshot is
+	// the only record.
+	n.incoming = nil
+	if err := in.w.Commit(); err != nil {
+		return nil, err
+	}
+	if !whole {
+		// The state machine takes its image in memory: read back what was
+		// just stored.
+		stored, err := n.cfg.Snapshots.LoadSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		if stored.Index != snap.Index || stored.Term != snap.Term {
+			return nil, fmt.Errorf("raft: stored snapshot is at %d/%d, not the %d/%d just received", stored.Index, stored.Term, snap.Index, snap.Term)
+		}
+		snap = stored
 	}
 	// If our log holds the snapshot's last entry, everything up to it
 	// matches the leader and the entries after it can stay. Otherwise
@@ -1274,7 +1397,23 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) (*InstallSnapsho
 	default:
 	}
 	n.logf("installed snapshot at index %d from %s", snap.Index, args.LeaderID)
-	return &InstallSnapshotReply{Term: n.currentTerm}, nil
+	return reply, nil
+}
+
+// incomingSnapshot is a snapshot being received in pieces: the next
+// piece must start at next.
+type incomingSnapshot struct {
+	index, term uint64
+	size, next  uint64
+	w           SnapshotWriter
+}
+
+// dropIncomingLocked discards a snapshot being received, if any.
+func (n *Node) dropIncomingLocked() {
+	if n.incoming != nil {
+		n.incoming.w.Abort()
+		n.incoming = nil
+	}
 }
 
 // --- helpers -------------------------------------------------------------

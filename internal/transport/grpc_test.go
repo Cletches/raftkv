@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"net"
 	"path/filepath"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	raftv1 "github.com/Cletches/raftkv/gen/raft/v1"
 	"github.com/Cletches/raftkv/internal/raft"
 	"github.com/Cletches/raftkv/internal/storage"
 )
@@ -188,4 +190,73 @@ func checkReplicates(t *testing.T, leader *raft.Node, ids []string, mu *sync.Mut
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("command was not applied on all five nodes within 3s")
+}
+
+// A piece of a larger snapshot crosses the wire with its offset, the
+// whole size, and whether more follow.
+func TestSnapshotPieceRoundTrip(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &snapshotCatcher{got: make(chan *raft.InstallSnapshotArgs, 1)}
+	g := grpc.NewServer(ServerOptions()...)
+	NewServer(h).Register(g)
+	go g.Serve(lis)
+	defer g.Stop()
+
+	c := NewClient(map[string]string{"b": lis.Addr().String()})
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, in := range []*raft.InstallSnapshotArgs{
+		{Term: 3, LeaderID: "a", Snapshot: raft.Snapshot{Index: 9, Term: 2, Data: []byte("first")}, Size: 10, More: true},
+		{Term: 3, LeaderID: "a", Snapshot: raft.Snapshot{Index: 9, Term: 2, Data: []byte("piece")}, Offset: 5, Size: 10},
+	} {
+		if _, err := c.InstallSnapshot(ctx, "b", in); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-h.got; !reflect.DeepEqual(got, in) {
+			t.Fatalf("server got %+v, want %+v", got, in)
+		}
+	}
+}
+
+// oldRaftServer stands in for a node older than v1.8: it has no
+// InstallSnapshotChunk.
+type oldRaftServer struct {
+	raftv1.UnimplementedRaftServer
+	whole int
+}
+
+func (s *oldRaftServer) InstallSnapshot(_ context.Context, req *raftv1.InstallSnapshotRequest) (*raftv1.InstallSnapshotResponse, error) {
+	s.whole++
+	return &raftv1.InstallSnapshotResponse{Term: req.GetTerm()}, nil
+}
+
+// To a node that takes snapshots only whole, a piece fails with
+// ErrSnapshotChunksUnsupported, and a whole snapshot still goes through.
+func TestSnapshotPieceToOldNode(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := &oldRaftServer{}
+	g := grpc.NewServer(ServerOptions()...)
+	raftv1.RegisterRaftServer(g, old)
+	go g.Serve(lis)
+	defer g.Stop()
+
+	c := NewClient(map[string]string{"b": lis.Addr().String()})
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	piece := &raft.InstallSnapshotArgs{Term: 3, LeaderID: "a", Snapshot: raft.Snapshot{Index: 9, Term: 2, Data: []byte("first")}, Size: 10, More: true}
+	if _, err := c.InstallSnapshot(ctx, "b", piece); !errors.Is(err, raft.ErrSnapshotChunksUnsupported) {
+		t.Fatalf("piece to an old node = %v, want ErrSnapshotChunksUnsupported", err)
+	}
+	whole := &raft.InstallSnapshotArgs{Term: 3, LeaderID: "a", Snapshot: raft.Snapshot{Index: 9, Term: 2, Data: []byte("everything")}}
+	if _, err := c.InstallSnapshot(ctx, "b", whole); err != nil || old.whole != 1 {
+		t.Fatalf("whole snapshot to an old node: err %v, received %d", err, old.whole)
+	}
 }

@@ -14,8 +14,14 @@ func (n *Node) logBounds() (snap, last uint64) {
 	return n.log[0].Index, n.lastLogIndexLocked()
 }
 
+// smallSnapshots snapshots every threshold entries and sends snapshots
+// in 512-byte pieces, so tests with snapshots exercise sending them in
+// pieces too.
 func smallSnapshots(threshold uint64) func(*Config) {
-	return func(cfg *Config) { cfg.SnapshotThreshold = threshold }
+	return func(cfg *Config) {
+		cfg.SnapshotThreshold = threshold
+		cfg.SnapshotChunkSize = 512
+	}
 }
 
 // --- loading after a crash ------------------------------------------------

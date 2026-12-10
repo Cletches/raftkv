@@ -164,7 +164,7 @@ func TestLinearizableUnderFaults(t *testing.T) {
 	// through InstallSnapshot and restarts load from a snapshot.
 	t.Run("snapshots", func(t *testing.T) {
 		t.Parallel()
-		c := runLinearizable(t, func(cfg *raft.Config) { cfg.SnapshotThreshold = 25 })
+		c := runLinearizable(t, func(cfg *raft.Config) { cfg.SnapshotThreshold = 25; cfg.SnapshotChunkSize = 1024 })
 		for _, id := range c.ids() {
 			if snap := c.storedSnapshot(id); snap.Index == 0 {
 				t.Errorf("node %s never took or installed a snapshot; this variant tested nothing", id)
