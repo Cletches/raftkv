@@ -27,9 +27,10 @@ func (c *clusterService) node() (Proposer, error) {
 	return c.s.node, nil
 }
 
-// changeResult turns the outcome of a membership change into a response
-// header or a gRPC error. Errors a retry may fix (another change in
-// progress, a server still catching up, lost leadership) are Unavailable,
+// changeResult turns the outcome of a membership change or leadership
+// transfer into a response header or a gRPC error. Errors a retry may fix
+// (another change in progress, a server still catching up, a transfer that
+// timed out) are Unavailable,
 // which the client retries; the rest are FailedPrecondition, which it
 // doesn't.
 func changeResult(n Proposer, err error) (*kvv1.ResponseHeader, error) {
@@ -38,7 +39,7 @@ func changeResult(n Proposer, err error) (*kvv1.ResponseHeader, error) {
 		return &kvv1.ResponseHeader{}, nil
 	case errors.Is(err, raft.ErrNotLeader):
 		return notLeader(n), nil
-	case errors.Is(err, raft.ErrLastVoter), errors.Is(err, raft.ErrAddressConflict):
+	case errors.Is(err, raft.ErrLastVoter), errors.Is(err, raft.ErrAddressConflict), errors.Is(err, raft.ErrNotVoter):
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	default:
 		return nil, status.Error(codes.Unavailable, err.Error())
@@ -75,6 +76,19 @@ func (c *clusterService) RemoveServer(ctx context.Context, req *kvv1.RemoveServe
 		return nil, err
 	}
 	return &kvv1.RemoveServerResponse{Header: h}, nil
+}
+
+// TransferLeadership implements kvv1.ClusterServer.
+func (c *clusterService) TransferLeadership(ctx context.Context, req *kvv1.TransferLeadershipRequest) (*kvv1.TransferLeadershipResponse, error) {
+	n, err := c.node()
+	if err != nil {
+		return nil, err
+	}
+	h, err := changeResult(n, n.TransferLeadership(ctx, req.GetId()))
+	if err != nil {
+		return nil, err
+	}
+	return &kvv1.TransferLeadershipResponse{Header: h}, nil
 }
 
 // ListMembers implements kvv1.ClusterServer. Only the leader answers, so

@@ -173,3 +173,32 @@ func listenAgain(addr string) (net.Listener, error) {
 	}
 	return nil, err
 }
+
+// Leadership moves to a named node over gRPC, and the client follows it.
+func TestTransferLeadershipOverGRPC(t *testing.T) {
+	c := startCluster(t, 3)
+	cl := c.client()
+	if err := cl.Put(ctx(t, 10*time.Second), "k", []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	old := c.leader()
+	target := "n1"
+	if old == target {
+		target = "n2"
+	}
+	if err := cl.TransferLeadership(ctx(t, 10*time.Second), target); err != nil {
+		t.Fatalf("TransferLeadership(%s): %v", target, err)
+	}
+	if _, state, _ := c.node(target).Raft.Status(); state != raft.Leader {
+		t.Fatalf("%s is %v after the transfer, want leader", target, state)
+	}
+	if err := cl.Put(ctx(t, 10*time.Second), "k", []byte("v2")); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := mustGet(t, cl, "k"); v != "v2" {
+		t.Fatalf("Get(k) = %q, want v2", v)
+	}
+	if err := cl.TransferLeadership(ctx(t, 10*time.Second), "nobody"); err == nil {
+		t.Fatal("transfer to a non-member succeeded")
+	}
+}

@@ -26,6 +26,7 @@ type Handler interface {
 	HandleRequestVote(*raft.RequestVoteArgs) (*raft.RequestVoteReply, error)
 	HandleAppendEntries(*raft.AppendEntriesArgs) (*raft.AppendEntriesReply, error)
 	HandleInstallSnapshot(*raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error)
+	HandleTimeoutNow(*raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error)
 }
 
 // MaxMessageSize caps one gRPC message in either direction. gRPC's default
@@ -98,6 +99,15 @@ func (s *Server) InstallSnapshot(_ context.Context, req *raftv1.InstallSnapshotR
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	return &raftv1.InstallSnapshotResponse{Term: reply.Term}, nil
+}
+
+// TimeoutNow implements raftv1.RaftServer.
+func (s *Server) TimeoutNow(_ context.Context, req *raftv1.TimeoutNowRequest) (*raftv1.TimeoutNowResponse, error) {
+	reply, err := s.h.HandleTimeoutNow(&raft.TimeoutNowArgs{Term: req.GetTerm(), LeaderID: req.GetLeaderId()})
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	return &raftv1.TimeoutNowResponse{Term: reply.Term}, nil
 }
 
 // reconnectParams keeps gRPC's reconnect backoff under the 150 ms minimum
@@ -300,4 +310,18 @@ func (c *Client) InstallSnapshot(ctx context.Context, peer string, args *raft.In
 		return nil, err
 	}
 	return &raft.InstallSnapshotReply{Term: resp.GetTerm()}, nil
+}
+
+// TimeoutNow implements raft.Transport.
+func (c *Client) TimeoutNow(ctx context.Context, peer string, args *raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error) {
+	stub, err := c.stub(peer)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := stub.TimeoutNow(ctx, &raftv1.TimeoutNowRequest{Term: args.Term, LeaderId: args.LeaderID})
+	c.record(peer, err)
+	if err != nil {
+		return nil, err
+	}
+	return &raft.TimeoutNowReply{Term: resp.GetTerm()}, nil
 }

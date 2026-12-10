@@ -43,6 +43,9 @@ func (h *snapshotCatcher) HandleRequestVote(*raft.RequestVoteArgs) (*raft.Reques
 func (h *snapshotCatcher) HandleAppendEntries(*raft.AppendEntriesArgs) (*raft.AppendEntriesReply, error) {
 	return nil, nil
 }
+func (h *snapshotCatcher) HandleTimeoutNow(*raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error) {
+	return nil, nil
+}
 func (h *snapshotCatcher) HandleInstallSnapshot(a *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error) {
 	h.got <- a
 	return &raft.InstallSnapshotReply{Term: a.Term}, nil

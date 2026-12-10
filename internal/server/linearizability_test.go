@@ -67,6 +67,14 @@ func (t *faultTransport) InstallSnapshot(ctx context.Context, peer string, args 
 	return t.inner.InstallSnapshot(ctx, peer, args)
 }
 
+func (t *faultTransport) TimeoutNow(ctx context.Context, peer string, args *raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error) {
+	if t.f.blocked(t.from, peer) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return t.inner.TimeoutNow(ctx, peer, args)
+}
+
 // --- the model ------------------------------------------------------------
 
 type opKind int

@@ -107,6 +107,16 @@ func (c *Client) RemoveServer(ctx context.Context, id string) error {
 	})
 }
 
+// TransferLeadership hands leadership to the voting member id, or, if id
+// is empty, to the follower whose log is furthest along. It returns once
+// the new leader has taken over. Naming the target makes it safe to retry.
+func (c *Client) TransferLeadership(ctx context.Context, id string) error {
+	return c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, _ *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+		resp, err := kvv1.NewClusterClient(conn).TransferLeadership(ctx, &kvv1.TransferLeadershipRequest{Id: id})
+		return resp.GetHeader(), err
+	})
+}
+
 // Members returns the cluster's members, as the leader sees them.
 func (c *Client) Members(ctx context.Context) (raft.Membership, error) {
 	var m raft.Membership

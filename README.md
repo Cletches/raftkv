@@ -17,6 +17,7 @@ A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are
 - **Bounded log.** Every 8192 applied entries, each node snapshots its state and deletes the log entries the snapshot covers. A node that falls too far behind is sent the leader's snapshot instead of the entries.
 - **Automatic failover.** When the leader dies, the others elect a new one, usually within a few hundred milliseconds. The client finds the new leader on its own.
 - **Online membership changes.** Servers can be added and removed one at a time while the cluster keeps serving. A new server joins as a non-voter and becomes a voter only once it has caught up, so it never weakens the majority.
+- **Planned leader changes.** Leadership can be handed to a chosen node in about one round trip, instead of waiting out an election timeout. A leader that removes itself hands over the same way.
 - **No needless elections.** A node that was cut off can't force an election when it rejoins, and a follower that loses its link to the leader can't depose it (PreVote). A leader cut off with a minority steps down within about 300 ms, so clients are redirected instead of waiting (check-quorum).
 
 ## Demo
@@ -100,6 +101,7 @@ kvctl [-config cluster.json] [-timeout 10s] delete KEY
 kvctl [-config cluster.json] [-timeout 10s] members                       # ID, address, voter or non-voter
 kvctl [-config cluster.json] [-timeout 10s] add-server ID HOST:PORT
 kvctl [-config cluster.json] [-timeout 10s] remove-server ID
+kvctl [-config cluster.json] [-timeout 10s] transfer-leader [ID]          # no ID: the most up-to-date follower
 ```
 
 **The cluster file** lists the founding members' IDs and addresses. Both binaries read the same file:
@@ -129,7 +131,9 @@ Once a node has started, its membership lives in its log and snapshot; the clust
 ./bin/kvctl members
 ```
 
-`add-server` adds the new node as a non-voter, waits until it has copied the log (or the leader's snapshot), then makes it a voter. Both commands are safe to repeat. See [DESIGN.md](DESIGN.md#membership-changes) for the rules that keep this safe.
+`add-server` adds the new node as a non-voter, waits until it has copied the log (or the leader's snapshot), then makes it a voter. Both commands are safe to repeat.
+
+To move leadership off a node before stopping it, run `kvctl transfer-leader` first. Writes pause for the handover, at most 300 ms; if the target doesn't take over in that time, the old leader carries on. See [DESIGN.md](DESIGN.md#membership-changes) for the rules that keep this safe.
 
 ## How it works
 
@@ -158,6 +162,7 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 - **Simulated network.** `internal/raft` runs whole clusters in one process over a fake network that drops, delays and partitions messages. A watcher fails the test the moment two nodes lead the same term (Election Safety), or two nodes apply different entries at the same index (State Machine Safety).
 - **Scenarios:** a leader crash during writes, followers catching up after a disconnect, minority and majority partitions, a three-way split with no majority, a follower that loses only its link to the leader, a rejoining node that must not raise its term, a cut-off leader stepping down on its own, a cut-off old leader whose uncommitted entries must be discarded, single-node and whole-cluster restarts from disk, no acknowledgement without a majority, entries on a link too slow to deliver them within the RPC timeout, and the Figure 8 commit case.
 - **Membership changes.** Adding a server that catches up from the log or from a snapshot; a waiting server that never campaigns; removing followers, and the leader itself, with PreVote off so nothing else keeps it quiet; a non-voter that doesn't count toward the majority, and a new voter that does; a second change refused while one is pending; a new leader that must commit in its own term before changing anything; a follower that rolls back an overwritten configuration; and configurations that survive restarts, from the log and then from a snapshot. Breaking each of these rules on purpose fails a test. Over gRPC, a joined node is added, the leader is removed, and a client that knows only one follower follows redirects to the new leader.
+- **Leadership transfer.** With a 1–2 s election timeout, a handover must finish in under 500 ms, which only an election that skips PreVote can do; the same holds when a leader removes itself. Also: a lagging target caught up first; the most up-to-date follower chosen when none is named; writes and membership changes refused during a transfer, and the transfer abandoned if the target never answers; non-voters and non-members refused. Breaking each rule on purpose fails a test.
 - **Snapshots.** Restarts from a snapshot plus the log after it; loading after a crash between the steps of taking or installing one; a follower brought back by InstallSnapshot; and a cut-off leader and follower whose uncommitted entries must give way to the majority's snapshot. In the simulated cluster a snapshot carries every entry a node applied, so a snapshot that disagrees with the committed log trips the State Machine Safety check. Over gRPC, a follower catches up through a snapshot holding a 6 MiB value, above gRPC's default 4 MiB message limit.
 - **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. Even seeds snapshot every 3 entries. `TestReplicationUnderChaos` does the same while writes are in flight and nodes restart, once with the full log and once with snapshots every 20 entries.
 - **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose). It runs twice: with the full log, and with snapshots every 25 entries.
@@ -179,7 +184,7 @@ make fuzz    # each fuzz target for 30s; FUZZTIME=2m to change
 v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
 
 - **Snapshots are sent whole.** A snapshot travels in one gRPC message, so the encoded state must stay under 256 MiB. It is also built in memory.
-- **Membership changes go one server at a time**, and there is no leadership transfer: when the leader removes itself, the others need an election timeout to pick a new one. Every node must run v1.4 or later before the first change.
+- **Membership changes go one server at a time.** Every node must run v1.4 or later before the first change, and v1.5 or later to transfer leadership.
 - **Only the leader serves reads.** Followers redirect. Each read costs the leader one heartbeat round; there are no lease-based reads, which would trade that round for clock assumptions.
 - **No TLS or authentication**, and no sharding.
 

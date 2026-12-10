@@ -97,6 +97,15 @@ type Node struct {
 	// so a slow transfer is not resent on every heartbeat.
 	appendInFlight map[string]context.CancelFunc
 
+	// Leadership transfer (leader only, DESIGN.md, Leadership transfer).
+	// transferTarget is the node being handed leadership, or "" when no
+	// transfer is running; no entries are appended while it is set.
+	// transferSent records that TimeoutNow has gone out, and the transfer
+	// is abandoned at transferDeadline.
+	transferTarget   string
+	transferSent     bool
+	transferDeadline time.Time
+
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
 	rng              *rand.Rand
@@ -301,6 +310,9 @@ func (n *Node) Propose(cmd []byte) (index, term uint64, isLeader bool, err error
 	if n.state != Leader {
 		return 0, 0, false, nil
 	}
+	if n.transferTarget != "" {
+		return 0, 0, true, ErrTransferInProgress
+	}
 	e := LogEntry{Index: n.lastLogIndexLocked() + 1, Term: n.currentTerm, Command: cmd}
 	if err := n.appendLocked([]LogEntry{e}); err != nil {
 		return 0, 0, true, err
@@ -422,6 +434,7 @@ func (n *Node) confirmReadsLocked() {
 // waiting for this term's first commit, so they see the node no longer
 // leads. Call it whenever the node stops being leader, and on Stop.
 func (n *Node) endLeadershipLocked(err error) {
+	n.transferTarget = ""
 	for _, r := range n.reads {
 		r.done <- err
 	}
@@ -462,6 +475,10 @@ func (n *Node) tick(now time.Time) {
 			n.stepDownLocked(n.currentTerm) // same term: nothing to persist
 			n.leaderID = ""
 			return
+		}
+		if n.transferTarget != "" && now.After(n.transferDeadline) {
+			n.logf("leadership transfer to %s timed out; accepting requests again", n.transferTarget)
+			n.transferTarget = ""
 		}
 		if !now.Before(n.nextHeartbeat) {
 			n.broadcastLocked()
@@ -821,6 +838,9 @@ func (n *Node) sendAppend(ctx context.Context, cancel context.CancelFunc, peer s
 			n.nextIndex[peer] = match + 1
 		}
 		n.advanceCommitLocked()
+		if peer == n.transferTarget {
+			n.maybeTimeoutNowLocked()
+		}
 		// More to send, and no transfer in flight that will carry it.
 		// Checking keeps a heartbeat's reply from triggering another
 		// heartbeat while a transfer is still under way.
@@ -900,6 +920,9 @@ func (n *Node) sendSnapshot(ctx context.Context, cancel context.CancelFunc, peer
 		n.nextIndex[peer] = snap.Index + 1
 	}
 	n.advanceCommitLocked()
+	if peer == n.transferTarget {
+		n.maybeTimeoutNowLocked()
+	}
 	if n.nextIndex[peer] <= n.lastLogIndexLocked() && n.appendInFlight[peer] == nil {
 		n.replicateLocked(peer)
 	}
@@ -938,11 +961,9 @@ func (n *Node) setCommitLocked(idx uint64) {
 	}
 	if n.state == Leader && n.membersIndex <= n.commitIndex && !n.members.IsVoter(n.cfg.ID) {
 		// The configuration that removed this leader has committed. The
-		// others go on without it (thesis section 4.2.2). Keep the term:
-		// nothing newer has been seen.
-		n.logf("no longer a voting member; stepping down in term %d", n.currentTerm)
-		n.stepDownLocked(n.currentTerm)
-		n.leaderID = ""
+		// others go on without it (thesis section 4.2.2), and the most
+		// up-to-date one is told to take over at once.
+		n.handOffLocked()
 	}
 }
 

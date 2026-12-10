@@ -105,6 +105,9 @@ func (n *Node) changeMembership(ctx context.Context, f func(Membership) (Members
 	if err := n.waitTermCommitLocked(ctx); err != nil {
 		return err
 	}
+	if n.transferTarget != "" {
+		return ErrTransferInProgress
+	}
 	if n.membersIndex > n.commitIndex {
 		return ErrChangeInProgress
 	}
