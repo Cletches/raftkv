@@ -255,6 +255,7 @@ const (
 	Cluster_RemoveServer_FullMethodName       = "/kv.v1.Cluster/RemoveServer"
 	Cluster_ListMembers_FullMethodName        = "/kv.v1.Cluster/ListMembers"
 	Cluster_TransferLeadership_FullMethodName = "/kv.v1.Cluster/TransferLeadership"
+	Cluster_GetVersion_FullMethodName         = "/kv.v1.Cluster/GetVersion"
 )
 
 // ClusterClient is the client API for Cluster service.
@@ -275,6 +276,9 @@ type ClusterClient interface {
 	// Hands leadership to the voting member id, or, if id is empty, to the
 	// one whose log is furthest along. Returns once it leads.
 	TransferLeadership(ctx context.Context, in *TransferLeadershipRequest, opts ...grpc.CallOption) (*TransferLeadershipResponse, error)
+	// Reports this node's version and the cluster version it has applied
+	// (DESIGN.md, Cluster version). Any node answers, leader or not.
+	GetVersion(ctx context.Context, in *GetVersionRequest, opts ...grpc.CallOption) (*GetVersionResponse, error)
 }
 
 type clusterClient struct {
@@ -325,6 +329,16 @@ func (c *clusterClient) TransferLeadership(ctx context.Context, in *TransferLead
 	return out, nil
 }
 
+func (c *clusterClient) GetVersion(ctx context.Context, in *GetVersionRequest, opts ...grpc.CallOption) (*GetVersionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetVersionResponse)
+	err := c.cc.Invoke(ctx, Cluster_GetVersion_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ClusterServer is the server API for Cluster service.
 // All implementations must embed UnimplementedClusterServer
 // for forward compatibility.
@@ -343,6 +357,9 @@ type ClusterServer interface {
 	// Hands leadership to the voting member id, or, if id is empty, to the
 	// one whose log is furthest along. Returns once it leads.
 	TransferLeadership(context.Context, *TransferLeadershipRequest) (*TransferLeadershipResponse, error)
+	// Reports this node's version and the cluster version it has applied
+	// (DESIGN.md, Cluster version). Any node answers, leader or not.
+	GetVersion(context.Context, *GetVersionRequest) (*GetVersionResponse, error)
 	mustEmbedUnimplementedClusterServer()
 }
 
@@ -364,6 +381,9 @@ func (UnimplementedClusterServer) ListMembers(context.Context, *ListMembersReque
 }
 func (UnimplementedClusterServer) TransferLeadership(context.Context, *TransferLeadershipRequest) (*TransferLeadershipResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method TransferLeadership not implemented")
+}
+func (UnimplementedClusterServer) GetVersion(context.Context, *GetVersionRequest) (*GetVersionResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetVersion not implemented")
 }
 func (UnimplementedClusterServer) mustEmbedUnimplementedClusterServer() {}
 func (UnimplementedClusterServer) testEmbeddedByValue()                 {}
@@ -458,6 +478,24 @@ func _Cluster_TransferLeadership_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Cluster_GetVersion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetVersionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ClusterServer).GetVersion(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cluster_GetVersion_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ClusterServer).GetVersion(ctx, req.(*GetVersionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Cluster_ServiceDesc is the grpc.ServiceDesc for Cluster service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -480,6 +518,10 @@ var Cluster_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "TransferLeadership",
 			Handler:    _Cluster_TransferLeadership_Handler,
+		},
+		{
+			MethodName: "GetVersion",
+			Handler:    _Cluster_GetVersion_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

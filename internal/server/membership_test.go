@@ -22,7 +22,7 @@ func (c *testCluster) join(id string) string {
 	}
 	addr := lis.Addr().String()
 	dir := filepath.Join(c.t.TempDir(), id)
-	n, err := Start(Config{ID: id, Join: true, Addr: addr, DataDir: dir, Listener: lis, WrapTransport: c.wrap, TuneRaft: c.tune})
+	n, err := Start(Config{ID: id, Join: true, Addr: addr, DataDir: dir, Listener: lis, WrapTransport: c.wrap, TuneRaft: c.tune, TuneKV: c.tuneKV(id)})
 	if err != nil {
 		c.t.Fatalf("start %s: %v", id, err)
 	}

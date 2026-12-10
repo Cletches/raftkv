@@ -39,6 +39,9 @@ service Cluster {
   // Hands leadership to the voting member id, or, if id is empty, to the
   // one whose log is furthest along. Returns once it leads.
   rpc TransferLeadership(TransferLeadershipRequest) returns (TransferLeadershipResponse);
+  // Reports this node's version and the cluster version it has applied
+  // (DESIGN.md, Cluster version). Any node answers, leader or not.
+  rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
 }
 
 message AddServerRequest {
@@ -63,6 +66,17 @@ message ListMembersRequest {}
 message ListMembersResponse {
   ResponseHeader header = 1;
   repeated Member members = 2;
+  // The cluster version the leader has applied.
+  uint32 cluster_version = 3;
+}
+
+message GetVersionRequest {}
+
+message GetVersionResponse {
+  // The newest cluster version this node's binary supports.
+  uint32 node_version = 1;
+  // The cluster version committed to the log, as this node has applied it.
+  uint32 cluster_version = 2;
 }
 
 message TransferLeadershipRequest {
@@ -77,6 +91,10 @@ message Member {
   string id = 1;
   string address = 2;
   bool voter = 3;
+  // The member's node version, if version_known: the leader asked it
+  // just now and it answered.
+  uint32 version = 4;
+  bool version_known = 5;
 }
 
 // Every write carries a session and a sequence number that goes up by one
@@ -140,6 +158,8 @@ message Command {
     OP_DELETE = 3;
     // Opens a session whose ID is this entry's log index.
     OP_REGISTER = 4;
+    // Raises the cluster version to cluster_version. It never goes down.
+    OP_SET_VERSION = 5;
   }
   Op op = 1;
   string key = 2;
@@ -154,6 +174,8 @@ message Command {
   // command is applied. The leader sets it now and then; every node drops
   // the same sessions at the same entry, whatever its own clock says.
   int64 expire_before_ms = 8;
+  // For OP_SET_VERSION.
+  uint32 cluster_version = 9;
 }
 
 // StateSnapshot is the state machine image in a Raft snapshot: every key,
@@ -165,6 +187,8 @@ message StateSnapshot {
   map<string, Session> sessions = 2;
   // Sessions opened with RegisterClient, keyed by session_id.
   map<uint64, Session> registered = 3;
+  // The cluster version (DESIGN.md, Cluster version).
+  uint32 cluster_version = 4;
 }
 
 message Session {

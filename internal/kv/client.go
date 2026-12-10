@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +30,17 @@ const DefaultAttemptTimeout = 1500 * time.Millisecond
 // was applied. The write may or may not have happened. The client opens a
 // new session for its next write.
 var ErrSessionExpired = errors.New("kv: session expired while retrying; the write may or may not have been applied")
+
+// refusedError is a request the server refused, and would refuse again:
+// InvalidArgument or FailedPrecondition.
+type refusedError struct{ msg string }
+
+func (e *refusedError) Error() string {
+	if strings.HasPrefix(e.msg, "kv: ") { // the server's own errors say so already
+		return e.msg
+	}
+	return "kv: " + e.msg
+}
 
 // errUnimplemented marks a call the server doesn't support.
 var errUnimplemented = errors.New("kv: not supported by the server")
@@ -53,8 +65,11 @@ type Client struct {
 	seq     uint64
 	session uint64 // 0 until registered
 	legacy  bool   // the server has no RegisterClient: use id
-	leader  string
-	conns   map[string]*grpc.ClientConn
+	// retrySession is when to try RegisterClient again after the cluster
+	// refused sessions (its version is too low); until then, use id.
+	retrySession time.Time
+	leader       string
+	conns        map[string]*grpc.ClientConn
 }
 
 // NewClient returns a client for the cluster whose nodes are at addrs.
@@ -133,16 +148,46 @@ func (c *Client) TransferLeadership(ctx context.Context, id string) error {
 
 // Members returns the cluster's members, as the leader sees them.
 func (c *Client) Members(ctx context.Context) (raft.Membership, error) {
+	info, err := c.ClusterInfo(ctx)
 	var m raft.Membership
+	for _, x := range info.Members {
+		m = append(m, x.Member)
+	}
+	return m, err
+}
+
+// ClusterInfo is the leader's view of the cluster.
+type ClusterInfo struct {
+	Members []MemberInfo
+	// Version is the cluster version (DESIGN.md, Cluster version).
+	Version uint32
+}
+
+// MemberInfo is one member and its node version.
+type MemberInfo struct {
+	raft.Member
+	Version uint32
+	// VersionKnown is false if the member didn't answer the leader.
+	VersionKnown bool
+}
+
+// ClusterInfo returns the members, their versions, and the cluster
+// version, as the leader sees them.
+func (c *Client) ClusterInfo(ctx context.Context) (ClusterInfo, error) {
+	var info ClusterInfo
 	err := c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, _ *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
 		resp, err := kvv1.NewClusterClient(conn).ListMembers(ctx, &kvv1.ListMembersRequest{})
-		m = nil
+		info = ClusterInfo{Version: resp.GetClusterVersion()}
 		for _, x := range resp.GetMembers() {
-			m = append(m, raft.Member{ID: x.GetId(), Addr: x.GetAddress(), Voter: x.GetVoter()})
+			info.Members = append(info.Members, MemberInfo{
+				Member:       raft.Member{ID: x.GetId(), Addr: x.GetAddress(), Voter: x.GetVoter()},
+				Version:      x.GetVersion(),
+				VersionKnown: x.GetVersionKnown(),
+			})
 		}
 		return resp.GetHeader(), err
 	})
-	return m, err
+	return info, err
 }
 
 type call func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error)
@@ -187,9 +232,15 @@ func (c *Client) write(ctx context.Context, fn call) error {
 	return err
 }
 
-// registerLocked opens a session if the client has none.
+// sessionRetryInterval is how long a client uses its client ID after the
+// cluster refused to open a session.
+const sessionRetryInterval = 30 * time.Second
+
+// registerLocked opens a session if the client has none. If the cluster
+// can't open sessions yet, the client goes on without one, using its
+// client ID, and tries again later.
 func (c *Client) registerLocked(ctx context.Context) error {
-	if c.session != 0 || c.legacy {
+	if c.session != 0 || c.legacy || time.Now().Before(c.retrySession) {
 		return nil
 	}
 	var id uint64
@@ -201,6 +252,9 @@ func (c *Client) registerLocked(ctx context.Context) error {
 	switch {
 	case errors.Is(err, errUnimplemented):
 		c.legacy = true // a server older than v1.6: dedupe by client ID
+		return nil
+	case errors.As(err, new(*refusedError)):
+		c.retrySession = time.Now().Add(sessionRetryInterval)
 		return nil
 	case err != nil:
 		return fmt.Errorf("kv: open session: %w", err)
@@ -247,7 +301,7 @@ func (c *Client) send(ctx context.Context, h *kvv1.RequestHeader, fn call) (resp
 		case code == codes.Unimplemented:
 			return nil, uncertain, fmt.Errorf("%w: %s", errUnimplemented, status.Convert(err).Message())
 		case code == codes.InvalidArgument || code == codes.FailedPrecondition:
-			return nil, uncertain, fmt.Errorf("kv: %s", status.Convert(err).Message()) // retrying won't help
+			return nil, uncertain, &refusedError{status.Convert(err).Message()} // retrying won't help
 		case err != nil:
 			lastErr = err
 			uncertain = true

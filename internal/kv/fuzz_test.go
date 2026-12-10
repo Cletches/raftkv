@@ -17,6 +17,7 @@ func FuzzRestoreStateMachine(f *testing.F) {
 	sm.Apply(0, put("c2", 4, "b", ""))
 	sm.Apply(7, register(100))
 	sm.Apply(8, sput(7, 1, 150, "c", "3"))
+	sm.Apply(9, setVersion(1))
 	seed, err := sm.Snapshot()
 	if err != nil {
 		f.Fatal(err)
@@ -48,7 +49,7 @@ func FuzzRestoreStateMachine(f *testing.F) {
 func FuzzApplyEntry(f *testing.F) {
 	expiring := sput(1, 1, 500, "k", "v")
 	expiring.ExpireBeforeMs = 400
-	for _, cmd := range []*kvv1.Command{put("c", 1, "k", "v"), del("c", 2, "k"), get("c", 3, "k"), register(100), sput(1, 1, 200, "k", "v"), expiring} {
+	for _, cmd := range []*kvv1.Command{put("c", 1, "k", "v"), del("c", 2, "k"), get("c", 3, "k"), register(100), sput(1, 1, 200, "k", "v"), expiring, setVersion(1)} {
 		b, err := encodeCommand(cmd)
 		if err != nil {
 			f.Fatal(err)
@@ -69,7 +70,7 @@ func FuzzApplyEntry(f *testing.F) {
 		if err != nil {
 			t.Fatalf("restore of our own snapshot: %v", err)
 		}
-		if again.Sessions() != s.Sessions() || again.Len() != s.Len() {
+		if again.Sessions() != s.Sessions() || again.Len() != s.Len() || again.Version() != s.ClusterVersion() {
 			t.Fatalf("restore changed sizes: sessions %d -> %d, keys %d -> %d", s.Sessions(), again.Sessions(), s.Len(), again.Len())
 		}
 	})

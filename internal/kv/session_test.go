@@ -132,6 +132,7 @@ func TestSessionSnapshotRoundTrip(t *testing.T) {
 type scriptedKV struct {
 	kvv1.UnimplementedKVServer
 	noRegister bool
+	refuse     int // refuse this many RegisterClient calls (cluster version too low)
 
 	mu        sync.Mutex
 	registers int
@@ -145,6 +146,10 @@ func (s *scriptedKV) RegisterClient(context.Context, *kvv1.RegisterClientRequest
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.refuse > 0 {
+		s.refuse--
+		return nil, status.Error(codes.FailedPrecondition, "sessions not enabled yet")
+	}
 	s.registers++
 	return &kvv1.RegisterClientResponse{Header: &kvv1.ResponseHeader{}, SessionId: uint64(100 * s.registers)}, nil
 }

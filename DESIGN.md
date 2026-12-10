@@ -1,6 +1,6 @@
 # raftkv v1 design
 
-Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote, check-quorum, snapshots, membership changes, and leadership transfer came after v1.0.0 and are described in their own sections.
+Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote, check-quorum, snapshots, membership changes, leadership transfer, client sessions, and the cluster version came after v1.0.0 and are described in their own sections.
 
 ## Goals and non-goals
 
@@ -208,7 +208,7 @@ A leader may remove itself. Until the change commits it keeps leading but doesn'
 
 **Operating it.** The `Cluster` gRPC service (`AddServer`, `RemoveServer`, `ListMembers`) is served by the leader, with the same "not leader" redirects as the KV service. `kvctl add-server`, `remove-server` and `members` call it. Both changes are safe to retry: adding a server that is already a voter at that address, or removing one that is not a member, succeeds without changing anything.
 
-**Upgrading.** Nodes from v1.3 and earlier don't know configuration entries. Upgrade every node before the first change. Once a node has written a configuration entry or a snapshot in the new format, it can't be downgraded: older versions refuse the log (the marked term looks like a term from the future) and the snapshot file (an unknown version).
+**Upgrading.** Nodes from v1.3 and earlier don't know configuration entries. Upgrade every node before the first change; since v1.7 a v1.7 leader enforces this (see Cluster version). Once a node has written a configuration entry or a snapshot in the new format, it can't be downgraded: older versions refuse the log (the marked term looks like a term from the future) and the snapshot file (an unknown version).
 
 ## Leadership transfer
 
@@ -276,7 +276,23 @@ Until v1.6 the dedupe table was keyed by a random client ID and never shrank. `k
 
 **Safety.** Expiry can never cause a write in a registered session to be applied twice. Applying it needs a live session holding the write's `seq`, and once a session is gone it never comes back. (Client-ID entries, below, have no such guard: a retry that arrives after its entry expired is applied again. The TTL is far longer than any retry loop, so in practice this means a client that was cut off for an hour.) The cost of a wrong clock is availability, not correctness. A leader whose clock runs far ahead may expire sessions early, so some clients get `ErrSessionExpired` for writes they were retrying. The TTL (default 1 hour, `-session-ttl`) is far longer than any client keeps retrying one operation, so this takes a clock that is wrong by most of an hour.
 
-**Compatibility.** Commands with only a `clientId`, from old clients or replayed from old logs, still dedupe by client ID. Those entries carry a last-used time and expire like sessions (entries from before v1.6 have none, so the first cutoff drops them). A v1.6 client talking to an older server gets "unimplemented" from `RegisterClient` and falls back to its client ID. Every node must run v1.6 before any client uses sessions: an older follower would ignore the register entry's meaning and apply a session's writes without dedupe.
+**Compatibility.** Commands with only a `clientId`, from old clients or replayed from old logs, still dedupe by client ID. Those entries carry a last-used time and expire like sessions (entries from before v1.6 have none, so the first cutoff drops them). A v1.6 client talking to an older server gets "unimplemented" from `RegisterClient` and falls back to its client ID. Every node must run v1.6 before any client uses sessions: an older follower would ignore the register entry's meaning and apply a session's writes without dedupe. Since v1.7 a v1.7 leader enforces this (see Cluster version); until then the client keeps using its client ID.
+
+## Cluster version
+
+Three releases in a row added something every node must understand before anyone uses it: configuration entries (v1.4), TimeoutNow (v1.5), and sessions (v1.6). Until v1.7 the only protection was a line in the docs saying to upgrade every node first. For two of these, ignoring that line breaks things: an old follower misreads configuration entries, or applies session writes without dedupe, and duplicates writes. Since v1.7 the cluster checks the versions itself.
+
+- **Node version.** Each binary has one: the newest cluster version it supports (`kv.NodeVersion`). It goes up only when a release adds something every node must understand. v1.7 is 1. Binaries older than v1.7 have no `GetVersion` RPC and count as 0, so v1.4, v1.5 and v1.6 look alike, and every gated feature needs version 1.
+- **Cluster version.** It is the version every member is known to support, and it is kept in the log: an `OP_SET_VERSION` command, applied by the state machine, stored in snapshots. It starts at 0 and never goes down, so every node agrees on it and a leader change doesn't lose it.
+- **Raised when first needed.** When a feature needs a higher version than the cluster has, the leader asks every member for its node version (`Cluster.GetVersion`, 500 ms each, all at once). If every member answers with enough, it commits the lowest answer as the cluster version and goes on. If a member is too old or doesn't answer, the request is refused with that member named. The leader then keeps refusing without asking again for 2 s, unless the membership changes. That way a dead member doesn't cost every request a round of probes.
+- **What is gated:**
+  - **`RegisterClient`** needs version 1. If refused (FailedPrecondition), the client writes with its client ID, which every version dedupes, and asks for a session again after 30 s. Writes keep working throughout an upgrade.
+  - **`AddServer`** needs version 1, and the new server must run at least the cluster version. A server older than that would apply entries it doesn't understand, so it is refused before anything is written to the log.
+  - **`RemoveServer`** needs version 1 among the members that stay. The leaving member stops getting entries once its removal is appended, so its version doesn't matter: a dead or old member can always be removed. It doesn't raise the cluster version.
+  - **Leadership transfer** is not gated. A transfer to a v1.4 node fails cleanly ("unimplemented"), and the other nodes vote as they always have.
+- **Once raised, members being down doesn't matter.** A member that is down when the version is first needed holds the raise back, since its version can't be confirmed. After the raise, only joining servers are checked.
+
+**Limits.** The checks run on a v1.7 leader. While an older node leads during a rolling upgrade, nothing is checked, just as before v1.7. Downgrading a node below the cluster version is not supported: nothing stops a v1.6 binary from restarting on a v1.7 node's data directory. `kvctl members` shows each member's version and the cluster version, so an operator can check before downgrading.
 
 ## Safety invariants and bugs to avoid
 
@@ -341,6 +357,7 @@ Decided 2026-12-03:
 | Membership | One server at a time; new servers join as non-voters and become voters once caught up (added after v1.3.0) |
 | Leadership transfer | TimeoutNow to a caught-up voter, which skips PreVote; writes pause for at most an election timeout (added after v1.4.0) |
 | Client sessions | Registered through the log and expired by a leader-stamped cutoff after 1 hour idle, so every replica expires the same sessions (added after v1.5.0) |
+| Cluster version | Kept in the log; the leader raises it when a feature first needs it and every member reports support; never lowered (added after v1.6.0) |
 | Demo | `docker compose` with 5 nodes and a kill-the-leader script |
 | Old code | Start fully clean, reuse nothing |
 | Module path | `github.com/Cletches/raftkv` |

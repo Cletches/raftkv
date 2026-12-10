@@ -19,6 +19,7 @@ A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are
 - **Automatic failover.** When the leader dies, the others elect a new one, usually within a few hundred milliseconds. The client finds the new leader on its own.
 - **Online membership changes.** Servers can be added and removed one at a time while the cluster keeps serving. A new server joins as a non-voter and becomes a voter only once it has caught up, so it never weakens the majority.
 - **Planned leader changes.** Leadership can be handed to a chosen node in about one round trip, instead of waiting out an election timeout. A leader that removes itself hands over the same way.
+- **Mixed versions are checked.** During a rolling upgrade, features that every node must understand (sessions, membership changes) stay off until every member runs a version that supports them. The leader checks, and records the result in the log. Writes keep working throughout.
 - **No needless elections.** A node that was cut off can't force an election when it rejoins, and a follower that loses its link to the leader can't depose it (PreVote). A leader cut off with a minority steps down within about 300 ms, so clients are redirected instead of waiting (check-quorum).
 
 ## Demo
@@ -100,7 +101,7 @@ raftkv -id n6 -join -addr HOST:PORT [-data ./data/n6] ...    # a node added late
 kvctl [-config cluster.json] [-timeout 10s] put KEY VALUE
 kvctl [-config cluster.json] [-timeout 10s] get KEY       # exits 1 if the key doesn't exist
 kvctl [-config cluster.json] [-timeout 10s] delete KEY
-kvctl [-config cluster.json] [-timeout 10s] members                       # ID, address, voter or non-voter
+kvctl [-config cluster.json] [-timeout 10s] members                       # ID, address, role, version; cluster version
 kvctl [-config cluster.json] [-timeout 10s] add-server ID HOST:PORT
 kvctl [-config cluster.json] [-timeout 10s] remove-server ID
 kvctl [-config cluster.json] [-timeout 10s] transfer-leader [ID]          # no ID: the most up-to-date follower
@@ -137,6 +138,17 @@ Once a node has started, its membership lives in its log and snapshot; the clust
 
 To move leadership off a node before stopping it, run `kvctl transfer-leader` first. Writes pause for the handover, at most 300 ms; if the target doesn't take over in that time, the old leader carries on. See [DESIGN.md](DESIGN.md#membership-changes) for the rules that keep this safe.
 
+**Upgrading.** Restart nodes on the new binary one at a time. Until every member runs v1.7 or later, a v1.7 leader refuses to add servers and doesn't open sessions; clients keep writing with their client IDs. `kvctl members` shows where things stand:
+
+```
+n1	127.0.0.1:7001	voter	version 1
+n2	127.0.0.1:7002	voter	version 1
+n3	127.0.0.1:7003	voter	version 0     # still on v1.6
+cluster version 0
+```
+
+Once every member reports version 1, the next session or membership change raises the cluster version to 1, and it stays there. See [DESIGN.md](DESIGN.md#cluster-version).
+
 ## How it works
 
 ```
@@ -166,6 +178,14 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 - **Membership changes.** Adding a server that catches up from the log or from a snapshot; a waiting server that never campaigns; removing followers, and the leader itself, with PreVote off so nothing else keeps it quiet; a non-voter that doesn't count toward the majority, and a new voter that does; a second change refused while one is pending; a new leader that must commit in its own term before changing anything; a follower that rolls back an overwritten configuration; and configurations that survive restarts, from the log and then from a snapshot. Breaking each of these rules on purpose fails a test. Over gRPC, a joined node is added, the leader is removed, and a client that knows only one follower follows redirects to the new leader.
 - **Leadership transfer.** With a 1–2 s election timeout, a handover must finish in under 500 ms, which only an election that skips PreVote can do; the same holds when a leader removes itself. Also: a lagging target caught up first; the most up-to-date follower chosen when none is named; writes and membership changes refused during a transfer, and the transfer abandoned if the target never answers; non-voters and non-members refused. Breaking each rule on purpose fails a test.
 - **Client sessions.** Duplicates within a session apply once, and refresh the session's last-used time; a write naming an unknown session is refused, not applied; sessions expire only by the cutoff in the log, and survive a snapshot with their last-used times. Against a scripted server, the client renews an expired session and resends, reports `ErrSessionExpired` when an earlier attempt timed out, and falls back to a client ID when the server predates sessions. Over gRPC, an idle client's session disappears from every node after the TTL and its next write succeeds in a new one; expiry turned off keeps sessions; a raw client-ID write still dedupes. Breaking each rule on purpose fails a test.
+- **Cluster version.**
+  - The first session raises the version on every node.
+  - An old member keeps sessions off, and writes still succeed with client IDs; upgrading it turns sessions on.
+  - An old member blocks adding servers but can itself be removed.
+  - A server older than the cluster version can't join.
+  - A member that is down blocks the first raise, but not later requests.
+
+  Breaking each rule on purpose fails a test. Checked by hand against a real v1.6.0 node: it blocks `add-server`, and removing it lets the cluster reach version 1.
 - **Snapshots.** Restarts from a snapshot plus the log after it; loading after a crash between the steps of taking or installing one; a follower brought back by InstallSnapshot; and a cut-off leader and follower whose uncommitted entries must give way to the majority's snapshot. In the simulated cluster a snapshot carries every entry a node applied, so a snapshot that disagrees with the committed log trips the State Machine Safety check. Over gRPC, a follower catches up through a snapshot holding a 6 MiB value, above gRPC's default 4 MiB message limit.
 - **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. Even seeds snapshot every 3 entries. `TestReplicationUnderChaos` does the same while writes are in flight and nodes restart, once with the full log and once with snapshots every 20 entries.
 - **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose). It runs twice: with the full log, and with snapshots every 25 entries.
@@ -187,8 +207,8 @@ make fuzz    # each fuzz target for 30s; FUZZTIME=2m to change
 v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
 
 - **Snapshots are sent whole.** A snapshot travels in one gRPC message, so the encoded state must stay under 256 MiB. It is also built in memory.
-- **Membership changes go one server at a time.** Every node must run v1.4 or later before the first change, and v1.5 or later to transfer leadership.
-- **Upgrade servers before clients for sessions.** Every node must run v1.6 or later before a v1.6 client writes; older clients keep working against v1.6 servers.
+- **Membership changes go one server at a time.**
+- **Upgrades are checked only by a v1.7 leader.** While an older node leads, nothing stops a membership change or a session with older members present, as before v1.7. Downgrading a node below the cluster version is not supported.
 - **Only the leader serves reads.** Followers redirect. Each read costs the leader one heartbeat round; there are no lease-based reads, which would trade that round for clock assumptions.
 - **No TLS or authentication**, and no sharding.
 

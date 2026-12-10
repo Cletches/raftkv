@@ -22,6 +22,9 @@ type testCluster struct {
 	tune  func(*raft.Config)
 	// sessionTTL is every node's Config.SessionTTL.
 	sessionTTL time.Duration
+	// versions overrides the node version a node reports, to stand in
+	// for an older binary. Set it before the node starts.
+	versions map[string]uint32
 
 	mu    sync.Mutex
 	nodes map[string]*Node
@@ -48,7 +51,21 @@ func startClusterTuned(t testing.TB, size int, wrap func(string, raft.Transport)
 // node (0 means the default).
 func startClusterSessions(t testing.TB, size int, wrap func(string, raft.Transport) raft.Transport, tune func(*raft.Config), ttl time.Duration) *testCluster {
 	t.Helper()
-	c := &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}, wrap: wrap, tune: tune, sessionTTL: ttl}
+	c := newTestCluster(t, wrap, tune)
+	c.sessionTTL = ttl
+	c.launch(size)
+	return c
+}
+
+// newTestCluster returns a cluster with no nodes; launch starts them.
+func newTestCluster(t testing.TB, wrap func(string, raft.Transport) raft.Transport, tune func(*raft.Config)) *testCluster {
+	return &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}, versions: map[string]uint32{}, wrap: wrap, tune: tune}
+}
+
+// launch starts size founding nodes, n1 to n<size>.
+func (c *testCluster) launch(size int) {
+	t := c.t
+	t.Helper()
 	listeners := map[string]net.Listener{}
 	for i := range size {
 		id := fmt.Sprintf("n%d", i+1)
@@ -68,7 +85,17 @@ func startClusterSessions(t testing.TB, size int, wrap func(string, raft.Transpo
 			c.stop(id)
 		}
 	})
-	return c
+}
+
+// tuneKV is every node's Config.TuneKV.
+func (c *testCluster) tuneKV(id string) func(*kv.Server) {
+	return func(s *kv.Server) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if v, ok := c.versions[id]; ok {
+			s.Version = v
+		}
+	}
 }
 
 func (c *testCluster) ids() []string {
@@ -83,7 +110,7 @@ func (c *testCluster) ids() []string {
 
 func (c *testCluster) start(id string, lis net.Listener) {
 	c.t.Helper()
-	n, err := Start(Config{ID: id, Addrs: c.addrs, DataDir: c.dirs[id], Listener: lis, WrapTransport: c.wrap, TuneRaft: c.tune, SessionTTL: c.sessionTTL})
+	n, err := Start(Config{ID: id, Addrs: c.addrs, DataDir: c.dirs[id], Listener: lis, WrapTransport: c.wrap, TuneRaft: c.tune, SessionTTL: c.sessionTTL, TuneKV: c.tuneKV(id)})
 	if err != nil {
 		c.t.Fatalf("start %s: %v", id, err)
 	}
