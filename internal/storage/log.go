@@ -68,42 +68,17 @@ func OpenFileLogStore(path string) (*FileLogStore, error) {
 
 // scan walks the file, records each entry's offset, and cuts a torn tail.
 func (s *FileLogStore) scan() error {
-	var off int64
-	hdr := make([]byte, recordHeader)
-	for {
-		if _, err := s.f.ReadAt(hdr, off); err != nil {
-			break // EOF or a short header: torn tail
-		}
-		length := binary.LittleEndian.Uint32(hdr[0:])
-		if length < recordBodyMin || length > maxRecordBody {
-			break
-		}
-		body := make([]byte, length)
-		if _, err := s.f.ReadAt(body, off+recordHeader); err != nil {
-			break
-		}
-		if crc32.Checksum(body, crcTable) != binary.LittleEndian.Uint32(hdr[4:]) {
-			break
-		}
-		idx := binary.LittleEndian.Uint64(body[0:])
-		if len(s.offsets) == 0 && idx >= 1 {
-			// A compacted log starts wherever its first record says.
-			s.first, s.next = idx, idx
-		}
-		if idx != s.next {
-			return fmt.Errorf("%w: log record at offset %d has index %d, want %d", ErrCorrupt, off, idx, s.next)
-		}
-		s.offsets = append(s.offsets, off)
-		s.next++
-		off += recordHeader + int64(length)
-	}
-	s.size = off
 	info, err := s.f.Stat()
 	if err != nil {
 		return fmt.Errorf("storage: stat log: %w", err)
 	}
-	if info.Size() > off {
-		if err := s.f.Truncate(off); err != nil {
+	offsets, first, next, valid, err := scanLog(s.f, info.Size())
+	if err != nil {
+		return err
+	}
+	s.offsets, s.first, s.next, s.size = offsets, first, next, valid
+	if info.Size() > valid {
+		if err := s.f.Truncate(valid); err != nil {
 			return fmt.Errorf("storage: cut torn tail: %w", err)
 		}
 		if err := s.f.Sync(); err != nil {
@@ -111,6 +86,46 @@ func (s *FileLogStore) scan() error {
 		}
 	}
 	return nil
+}
+
+// scanLog walks the records in the first size bytes of r. It returns where
+// each entry starts, the index of the first entry and the index the next
+// one must have (both 1 for an empty log), and the length of the valid
+// prefix. The first record that is short or fails its checksum ends the
+// valid prefix: it is a torn write. A record whose index breaks the
+// sequence is corruption, not a torn write, and fails with ErrCorrupt.
+func scanLog(r io.ReaderAt, size int64) (offsets []int64, first, next uint64, valid int64, err error) {
+	first, next = 1, 1
+	var off int64
+	hdr := make([]byte, recordHeader)
+	for off+recordHeader <= size {
+		if _, err := r.ReadAt(hdr, off); err != nil {
+			break
+		}
+		length := binary.LittleEndian.Uint32(hdr[0:])
+		if length < recordBodyMin || length > maxRecordBody || int64(length) > size-off-recordHeader {
+			break
+		}
+		body := make([]byte, length)
+		if _, err := r.ReadAt(body, off+recordHeader); err != nil {
+			break
+		}
+		if crc32.Checksum(body, crcTable) != binary.LittleEndian.Uint32(hdr[4:]) {
+			break
+		}
+		idx := binary.LittleEndian.Uint64(body[0:])
+		if len(offsets) == 0 && idx >= 1 {
+			// A compacted log starts wherever its first record says.
+			first, next = idx, idx
+		}
+		if idx != next {
+			return nil, 0, 0, 0, fmt.Errorf("%w: log record at offset %d has index %d, want %d", ErrCorrupt, off, idx, next)
+		}
+		offsets = append(offsets, off)
+		next++
+		off += recordHeader + int64(length)
+	}
+	return offsets, first, next, off, nil
 }
 
 // Load returns every stored entry, in index order.

@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 # Starts a 5-node raftkv cluster in Docker, writes a key, kills the leader,
 # shows the cluster electing a new one and still serving reads and writes,
-# then brings the old leader back as a follower.
+# then brings the old leader back. It has missed enough writes that it
+# catches up from the new leader's snapshot.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Quiet progress output hides compose's "Container ... Created" lines, so
 # only kvctl's own output shows.
 kv() { docker compose --progress quiet run --rm --no-deps kvctl "$@"; }
+
+# kv_many N writes keys key1..keyN from one container, which is much faster
+# than starting a container per write.
+kv_many() {
+  docker compose --progress quiet run --rm --no-deps --entrypoint sh kvctl -c \
+    'for i in $(seq 1 '"$1"'); do kvctl -config /etc/raftkv/cluster.json put "key$i" "value$i" >/dev/null; done'
+}
 
 # leader prints "<node> <term>" for the leader of the highest term any node
 # has logged, or nothing if no node has become leader yet. Choosing by term
@@ -59,7 +67,11 @@ kv get city
 kv put city Kumasi
 kv get city
 
-step "Bringing $L back; it rejoins as a follower"
+step "Writing 25 more keys while $L is down"
+kv_many 25
+echo "The others snapshot every 10 entries, so their logs no longer go back to where $L stopped."
+
+step "Bringing $L back; it catches up from a snapshot"
 # Count the old log lines first, so only what the restarted node logs is
 # shown. Its log from before the kill still says it became leader, which
 # would wrongly suggest it leads again.
@@ -76,5 +88,6 @@ else
   echo "Leader is now $NOW (term $NOWTERM)."
 fi
 kv get city
+kv get key25
 
 step "Done. Stop with: docker compose down -v"

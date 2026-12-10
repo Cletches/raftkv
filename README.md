@@ -6,7 +6,7 @@ A replicated key-value store built on the [Raft](https://raft.github.io/raft.pdf
 
 A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are down or cut off. Every operation is linearizable: once a write is acknowledged, every later read sees it, whichever node it goes to and whatever failed in between.
 
-**Status:** v1 is complete. The design and its trade-offs are in [DESIGN.md](DESIGN.md).
+**Status:** in active development; each release is listed under [Releases](https://github.com/Cletches/raftkv/releases). The design and its trade-offs are in [DESIGN.md](DESIGN.md).
 
 ## What v1 guarantees
 
@@ -26,7 +26,7 @@ With Docker running:
 ./scripts/demo.sh
 ```
 
-The script starts 5 nodes, writes a key, kills the leader, keeps reading and writing with the 4 that are left, then brings the old leader back as a follower:
+The script starts 5 nodes, writes a key, kills the leader, and keeps reading and writing with the 4 that are left. It then writes 25 more keys, so the others snapshot past where the old leader stopped, and brings it back: it catches up by installing the new leader's snapshot, without forcing an election. (The demo cluster snapshots every 10 entries instead of the default 8192.) An earlier run, before the snapshot step was added:
 
 ![Output of scripts/demo.sh: n5 is elected leader and city=Accra is written. n5 is killed and n4 becomes leader in term 2. Reads and writes keep working with 4 nodes, and n5 rejoins without forcing an election.](docs/images/demo-docker.png)
 
@@ -136,13 +136,16 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 - **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. Even seeds snapshot every 3 entries. `TestReplicationUnderChaos` does the same while writes are in flight and nodes restart, once with the full log and once with snapshots every 20 entries.
 - **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose). It runs twice: with the full log, and with snapshots every 25 entries.
 - **Storage.** Round trips and corruption detection for the state, log and snapshot files; compacting the log, and reopening it afterwards; recovery from a torn write at the end of the log.
+- **Fuzzing.** The state, snapshot and log decoders, the KV snapshot decoder, and the apply path get arbitrary bytes. They must reject bad input cleanly or accept it exactly: a file that decodes must re-encode to the same bytes, and a log must scan the same way after its torn tail is cut.
 
-CI runs `gofmt`, `go vet` and `go test -race -count=3 ./...` on every push and pull request:
+CI runs `gofmt`, `go vet`, `staticcheck`, `go test -race -count=3 ./...` and 10 seconds of fuzzing per target on every push and pull request:
 
 ![A passing GitHub Actions run: the gofmt, vet and test steps all succeed, with the race-enabled test step taking 2m 21s.](docs/images/ci-run.png)
 
 ```sh
 make test    # go vet + go test -race
+make lint    # staticcheck (pinned version)
+make fuzz    # each fuzz target for 30s; FUZZTIME=2m to change
 ```
 
 ## Limitations
