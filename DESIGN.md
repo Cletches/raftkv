@@ -62,6 +62,7 @@ Every node is a follower, a candidate, or a leader. Within one term at most one 
 | Election timeout | random in 150–300 ms, re-drawn on every reset | The paper's recommended range; randomness keeps split votes rare |
 | Heartbeat interval | 50 ms | Well under the 150 ms minimum timeout, so a healthy leader is never mistaken for a dead one (our choice; the paper gives no exact number) |
 | RPC timeout | 100 ms | Shorter than the minimum election timeout, so one hung peer can't block a round (our choice) |
+| Transfer timeout | 100 ms + payload at 1 MiB/s | For AppendEntries with entries and InstallSnapshot, which can be large (see Flow control) |
 
 **Rules**
 
@@ -118,6 +119,17 @@ The leader is the only node that accepts writes. An entry is committed once a ma
 4. Advance `commitIndex` to the highest N where a majority has `matchIndex ≥ N` **and** `log[N].term == currentTerm`. The term check is the Figure 8 rule: without it, a new leader can "commit" an old entry that a later leader overwrites.
 5. Right after election, append one no-op entry in the new term, so earlier entries can commit without waiting for a client write.
 
+### Flow control
+
+Entries can be large: a single value may be megabytes, and a batch carries up to 256 entries. A fixed 100 ms timeout can't cover that on a slow link or a busy machine. Every attempt would time out, and the entry would never commit. Resending the batch on every 50 ms heartbeat makes it worse, because the copies compete for the same link. So the leader treats an AppendEntries that carries entries, a *transfer*, differently from a heartbeat:
+
+1. **Timeout scaled to size.** A transfer may take the RPC timeout plus the time to send its payload at 1 MiB/s (`Config.MinTransferRate`). A small batch keeps a timeout close to 100 ms, so a lost one is retried quickly. A 6 MiB entry gets about 6 s.
+2. **One in flight per follower.** While a transfer to a follower is in flight, heartbeats to it carry no entries. They still keep it from starting an election and still confirm leadership. When the transfer returns, the next one goes out at once if more entries are waiting.
+3. **Only to followers that answer.** Transfers go only to a follower that answered something within the last 300 ms (the maximum election timeout). A follower that is down or cut off gets heartbeats only, so large payloads aren't sent into a partition again and again.
+4. **Cancelled when a follower goes quiet.** If a follower stops answering for 300 ms while a transfer to it is in flight, the transfer is cancelled. Without this, a transfer sent just before a partition would hang for its whole size-scaled timeout and delay the follower's catch-up by that long after it returns.
+
+Snapshots (see Snapshots) follow the same four rules.
+
 **Apply loop.** One goroutine applies entries from `lastApplied + 1` up to `commitIndex` in order, then wakes the client request waiting on that index. If a different entry lands at that index (leadership changed), the waiting request fails with "not leader" and the client retries.
 
 ## Persistence and crash safety
@@ -156,7 +168,7 @@ The in-memory log keeps a sentinel at position 0 holding the snapshot's index an
 
 A reply in the leader's term counts like an AppendEntries reply: it confirms reads, satisfies check-quorum, and moves `matchIndex` and `nextIndex` past the snapshot. A delayed AppendEntries that starts inside what a follower has already compacted is accepted: those entries are committed, so they match by definition and are skipped.
 
-**Unreachable followers.** A snapshot can take seconds to send, so InstallSnapshot has its own timeout (5 s; `Config.SnapshotTimeout`), and at most one is in flight per follower. The leader sends it only to a follower that answered within the last 300 ms. To one that is down or cut off, it sends ordinary AppendEntries from just after the snapshot instead. Those cost nothing if the follower stays away. If it comes back, its answer clears the way for the snapshot on the next heartbeat. If it already holds the snapshot's last entry, the probe succeeds and no snapshot is needed. Without this, a snapshot sent into a partition would hang for its full timeout and delay the follower's catch-up by that long after the partition heals.
+**Unreachable followers.** Sending a snapshot follows the flow-control rules for transfers (see Flow control): a timeout scaled to its size, at most one in flight per follower, sent only to a follower that answered within the last 300 ms, and cancelled if the follower goes quiet. Alongside it, and instead of it for a follower that isn't answering, the leader sends heartbeats from just after the snapshot. If the follower already holds the snapshot's last entry, the heartbeat succeeds and no snapshot is needed.
 
 **Costs and limits.**
 

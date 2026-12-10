@@ -354,3 +354,60 @@ func runReplicationChaos(t *testing.T, tune func(*Config)) {
 		t.Fatal("no node restored a snapshot; the snapshot variant tested nothing")
 	}
 }
+
+// Entries that take longer to deliver than the RPC timeout must still
+// commit: a large batch on a slow link can't arrive within the 100 ms meant
+// for heartbeats. Here each 512 KiB command takes 250 ms on a 2 MiB/s link.
+// Meanwhile the leader keeps at most one batch in flight per follower
+// rather than resending it on every heartbeat, and the heartbeats keep the
+// followers from starting elections.
+func TestSlowEntriesStillCommit(t *testing.T) {
+	c := newCluster(t, 3, 17)
+	leader := c.checkOneLeader()
+	term := c.term(leader)
+	c.net.mu.Lock()
+	c.net.bandwidth = 2 << 20
+	c.net.mu.Unlock()
+
+	big := strings.Repeat("x", 512<<10)
+	for i := range 3 {
+		c.propose(fmt.Sprintf("%d-%s", i, big), 5*time.Second)
+	}
+	c.net.mu.Lock()
+	maxInflight := c.net.maxInflight
+	c.net.mu.Unlock()
+	if maxInflight != 1 {
+		t.Fatalf("up to %d AppendEntries with entries were in flight on one link, want 1", maxInflight)
+	}
+	if got := c.currentLeader(); got != leader || c.term(leader) != term {
+		t.Fatalf("leadership changed during slow transfers: leader %q term %d, want %s term %d", got, c.term(leader), leader, term)
+	}
+}
+
+// A transfer sent to a follower that then drops off must not hold up its
+// catch-up once it returns. The leader cancels the transfer when the
+// follower stops answering heartbeats, instead of waiting out a timeout
+// sized for a large payload. While the follower is away, the leader sends
+// it heartbeats only, not fresh copies of the entries.
+func TestTransferToVanishedFollowerIsCancelled(t *testing.T) {
+	c := newClusterWith(t, 3, 18, func(cfg *Config) { cfg.MinTransferRate = 1 }) // ~10 s for a 10-byte batch
+	c.propose("warm-up", 3*time.Second)
+	leader := c.checkOneLeader()
+	f := c.without(leader)[0]
+
+	c.disconnect(f)
+	c.propose("while-away", 3*time.Second) // a transfer to f starts and hangs
+	time.Sleep(2 * DefaultElectionTimeoutMax)
+	c.net.mu.Lock()
+	before := c.net.transfers[[2]string{leader, f}]
+	c.net.mu.Unlock()
+	time.Sleep(4 * DefaultElectionTimeoutMax)
+	c.net.mu.Lock()
+	sentWhileAway := c.net.transfers[[2]string{leader, f}] - before
+	c.net.mu.Unlock()
+	if sentWhileAway > 0 {
+		t.Fatalf("leader sent %d batches of entries to %s while it was unreachable; want heartbeats only", sentWhileAway, f)
+	}
+	c.connect(f)
+	c.propose("back", 3*time.Second) // needs f to catch up within 3 s
+}
