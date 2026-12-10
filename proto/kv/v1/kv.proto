@@ -70,3 +70,17 @@ message Command {
   string client_id = 4;
   uint64 seq = 5;
 }
+
+// StateSnapshot is the state machine image in a Raft snapshot: every key,
+// plus each client's last sequence number and result, so a retry that
+// arrives after a snapshot is still recognised as a duplicate.
+message StateSnapshot {
+  map<string, bytes> data = 1;
+  map<string, Session> sessions = 2;
+}
+
+message Session {
+  uint64 seq = 1;
+  bool found = 2;
+  bytes value = 3;
+}

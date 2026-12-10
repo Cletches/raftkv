@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -29,7 +30,10 @@ type Node struct {
 	// acts on a term, vote, or entry that a crash could lose.
 	currentTerm uint64
 	votedFor    string
-	// log[0] is a sentinel with index 0 and term 0, so log[i].Index == i.
+	// log[0] is a sentinel standing for everything the latest snapshot
+	// covers: its Index and Term are the snapshot's (0 and 0 with no
+	// snapshot). The entry at index i is log[i-log[0].Index]; use
+	// entryLocked and termAtLocked rather than indexing directly.
 	log []LogEntry
 
 	// Volatile state.
@@ -68,6 +72,14 @@ type Node struct {
 	// peer last answered an AppendEntries in this term.
 	lastAck map[string]time.Time
 
+	// Snapshot state (DESIGN.md, Snapshots). pendingRestore is a snapshot
+	// installed from the leader that the apply goroutine has yet to hand
+	// to the state machine. sendingSnapshot marks peers with an
+	// InstallSnapshot in flight (leader only), so heartbeats don't start
+	// a second copy.
+	pendingRestore  *Snapshot
+	sendingSnapshot map[string]bool
+
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
 	rng              *rand.Rand
@@ -97,25 +109,50 @@ func NewNode(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("raft: load state: %w", err)
 	}
+	var snap Snapshot
+	if c.Snapshots != nil {
+		if snap, err = c.Snapshots.LoadSnapshot(); err != nil {
+			return nil, fmt.Errorf("raft: load snapshot: %w", err)
+		}
+	}
+	if snap.Term > term {
+		return nil, fmt.Errorf("raft: snapshot has term %d, newer than stored term %d", snap.Term, term)
+	}
 	stored, err := c.Log.Load()
 	if err != nil {
 		return nil, fmt.Errorf("raft: load log: %w", err)
 	}
-	log := make([]LogEntry, 1, len(stored)+1)
-	for i, e := range stored {
-		if e.Index != uint64(i+1) {
-			return nil, fmt.Errorf("raft: log entry %d has index %d", i+1, e.Index)
-		}
-		if e.Term > term {
-			return nil, fmt.Errorf("raft: log entry %d has term %d, newer than stored term %d", e.Index, e.Term, term)
-		}
-		log = append(log, e)
+	keep, discard, err := reconcileLog(snap, stored, term)
+	if err != nil {
+		return nil, err
 	}
+	// Bring the log on disk in line, in case a crash came between saving
+	// a snapshot and compacting the log. Compact also tells a store whose
+	// log is empty where the next entry goes.
+	if discard {
+		if err := c.Log.TruncateFrom(stored[0].Index); err != nil {
+			return nil, fmt.Errorf("raft: drop log that conflicts with the snapshot: %w", err)
+		}
+	}
+	if snap.Index > 0 {
+		if err := c.Log.Compact(snap.Index); err != nil {
+			return nil, fmt.Errorf("raft: compact log: %w", err)
+		}
+		if err := c.RestoreSnapshot(snap); err != nil {
+			return nil, fmt.Errorf("raft: restore snapshot at index %d: %w", snap.Index, err)
+		}
+	}
+	log := make([]LogEntry, 1, len(keep)+1)
+	log[0] = LogEntry{Index: snap.Index, Term: snap.Term}
+	log = append(log, keep...)
 	n := &Node{
 		cfg:         c,
 		currentTerm: term,
 		votedFor:    votedFor,
 		log:         log,
+		// Everything in the snapshot is committed and already applied.
+		commitIndex: snap.Index,
+		lastApplied: snap.Index,
 		state:       Follower,
 		rng:         rand.New(rand.NewSource(c.Seed)),
 		applyCh:     make(chan struct{}, 1),
@@ -129,6 +166,42 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	n.resetElectionTimerLocked()
 	return n, nil
+}
+
+// reconcileLog checks the stored log against the stored snapshot and
+// returns the entries to keep: those after the snapshot. discard reports
+// that the stored entries conflict with the snapshot and must all go.
+//
+// After a crash the log can still hold entries the snapshot covers (the
+// node saved the snapshot but crashed before compacting), so those are
+// dropped here. If the log holds the snapshot's last entry with a
+// different term, its later entries came from a log the leader has
+// overruled, and none can be kept (thesis section 5.3 / Figure 5.3).
+func reconcileLog(snap Snapshot, stored []LogEntry, term uint64) (keep []LogEntry, discard bool, err error) {
+	for i, e := range stored {
+		if e.Index == 0 || (i > 0 && e.Index != stored[i-1].Index+1) {
+			return nil, false, fmt.Errorf("raft: log entry %d has index %d after %d", i, e.Index, stored[max(i, 1)-1].Index)
+		}
+		if e.Term > term {
+			return nil, false, fmt.Errorf("raft: log entry %d has term %d, newer than stored term %d", e.Index, e.Term, term)
+		}
+	}
+	if len(stored) == 0 {
+		return nil, false, nil
+	}
+	first, last := stored[0].Index, stored[len(stored)-1].Index
+	switch {
+	case first > snap.Index+1:
+		return nil, false, fmt.Errorf("raft: log starts at entry %d, but the snapshot only covers through %d", first, snap.Index)
+	case snap.Index < first:
+		return stored, false, nil // first == snap.Index+1
+	case snap.Index > last:
+		return nil, false, nil // the snapshot covers the whole log
+	case stored[snap.Index-first].Term != snap.Term:
+		return nil, true, nil
+	default:
+		return stored[snap.Index-first+1:], false, nil
+	}
 }
 
 // Start runs the background loops: one fires elections and heartbeats, the
@@ -240,7 +313,7 @@ func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 			n.mu.Unlock()
 			return 0, ErrNotLeader
 		}
-		if n.log[n.commitIndex].Term == n.currentTerm {
+		if n.termAtLocked(n.commitIndex) == n.currentTerm {
 			break
 		}
 		// Newly elected: wait for the no-op (or any entry of this term)
@@ -521,6 +594,7 @@ func (n *Node) becomeLeaderLocked() {
 	for _, p := range n.peers {
 		n.lastAck[p] = now
 	}
+	n.sendingSnapshot = make(map[string]bool, len(n.peers))
 
 	// A no-op in the new term lets entries from earlier terms commit
 	// without waiting for a client write (DESIGN.md, leader rule 5).
@@ -566,14 +640,29 @@ func (n *Node) replicateLocked(peer string) {
 	if next > last+1 {
 		next = last + 1
 	}
+	base := n.log[0].Index
+	if next <= base {
+		// The entries this peer needs were compacted into the snapshot.
+		// Send it only to a peer that has answered recently: to one that
+		// is down or cut off, the call would hang for SnapshotTimeout and
+		// hold up the next attempt that long after the peer returns.
+		if time.Since(n.lastAck[peer]) < n.cfg.ElectionTimeoutMax {
+			n.sendSnapshotLocked(peer)
+			return
+		}
+		// Otherwise probe with the entries after the snapshot. Any answer
+		// marks the peer as reachable for the next heartbeat; a success
+		// means it already holds entry base and needs no snapshot.
+		next = base + 1
+	}
 	end := min(last+1, next+uint64(n.cfg.MaxEntriesPerAppend))
 	args := &AppendEntriesArgs{
 		Term:         n.currentTerm,
 		LeaderID:     n.cfg.ID,
 		PrevLogIndex: next - 1,
-		PrevLogTerm:  n.log[next-1].Term,
+		PrevLogTerm:  n.termAtLocked(next - 1),
 		// Copy: the slice is read after the lock is released.
-		Entries:      append([]LogEntry(nil), n.log[next:end]...),
+		Entries:      append([]LogEntry(nil), n.log[next-base:end-base]...),
 		LeaderCommit: n.commitIndex,
 	}
 	n.wg.Add(1)
@@ -637,13 +726,73 @@ func (n *Node) sendAppend(peer string, args *AppendEntriesArgs, readSeq uint64) 
 	}
 }
 
+// sendSnapshotLocked starts sending the latest snapshot to peer, unless a
+// send is already in flight.
+func (n *Node) sendSnapshotLocked(peer string) {
+	if n.sendingSnapshot[peer] {
+		return
+	}
+	n.sendingSnapshot[peer] = true
+	n.wg.Add(1)
+	go n.sendSnapshot(peer, &InstallSnapshotArgs{Term: n.currentTerm, LeaderID: n.cfg.ID}, n.readSeq)
+}
+
+// sendSnapshot reads the latest snapshot from the store and sends it to
+// peer. It reads without the lock: whatever snapshot is stored is
+// committed state, so a newer one than the caller saw is just as good.
+func (n *Node) sendSnapshot(peer string, args *InstallSnapshotArgs, readSeq uint64) {
+	defer n.wg.Done()
+	snap, err := n.cfg.Snapshots.LoadSnapshot()
+	var reply *InstallSnapshotReply
+	if err == nil {
+		args.Snapshot = snap
+		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.SnapshotTimeout)
+		reply, err = n.cfg.Transport.InstallSnapshot(ctx, peer, args)
+		cancel()
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.currentTerm == args.Term && n.state == Leader {
+		delete(n.sendingSnapshot, peer)
+	}
+	if n.stopped || err != nil {
+		return // the next heartbeat retries
+	}
+	if reply.Term > n.currentTerm {
+		n.stepDownLocked(reply.Term)
+		return
+	}
+	if n.state != Leader || n.currentTerm != args.Term {
+		return
+	}
+	// As with AppendEntries, any answer in our term confirms leadership.
+	n.lastAck[peer] = time.Now()
+	if readSeq > n.ackedSeq[peer] {
+		n.ackedSeq[peer] = readSeq
+		n.confirmReadsLocked()
+	}
+	// The peer now holds everything the snapshot covers: either it
+	// installed it, or it had already committed that far.
+	if snap.Index > n.matchIndex[peer] {
+		n.matchIndex[peer] = snap.Index
+	}
+	if snap.Index+1 > n.nextIndex[peer] {
+		n.nextIndex[peer] = snap.Index + 1
+	}
+	n.advanceCommitLocked()
+	if n.nextIndex[peer] <= n.lastLogIndexLocked() {
+		n.replicateLocked(peer)
+	}
+}
+
 // advanceCommitLocked moves commitIndex to the highest index stored on a
 // majority, but only through an entry of the current term. That term check
 // is the Figure 8 rule: counting replicas of an older-term entry is not
 // enough, because a later leader could still overwrite it.
 func (n *Node) advanceCommitLocked() {
 	for idx := n.lastLogIndexLocked(); idx > n.commitIndex; idx-- {
-		if n.log[idx].Term != n.currentTerm {
+		if n.termAtLocked(idx) != n.currentTerm {
 			// Earlier indexes are older terms too (terms never decrease
 			// along the log), so none of them can be committed by count.
 			return
@@ -670,7 +819,7 @@ func (n *Node) setCommitLocked(idx uint64) {
 	case n.applyCh <- struct{}{}:
 	default: // already signalled
 	}
-	if n.state == Leader && n.termCommitted != nil && n.log[idx].Term == n.currentTerm {
+	if n.state == Leader && n.termCommitted != nil && n.termAtLocked(idx) == n.currentTerm {
 		close(n.termCommitted) // reads can now trust commitIndex
 		n.termCommitted = nil
 	}
@@ -687,16 +836,27 @@ func (n *Node) applyLoop() {
 		case <-n.applyCh:
 		}
 		n.mu.Lock()
+		restore := n.pendingRestore
+		n.pendingRestore = nil
 		var batch []LogEntry
 		if n.commitIndex > n.lastApplied {
-			batch = append(batch, n.log[n.lastApplied+1:n.commitIndex+1]...)
+			base := n.log[0].Index
+			batch = append(batch, n.log[n.lastApplied+1-base:n.commitIndex+1-base]...)
 			n.lastApplied = n.commitIndex
 		}
 		n.mu.Unlock()
 
-		// Apply runs without the lock so a slow state machine can't stall
-		// elections or replication. Order is safe: only this goroutine
-		// applies.
+		// The state machine is only touched here, without the lock, so a
+		// slow one can't stall elections or replication. Order is safe:
+		// only this goroutine applies, restores and snapshots. A restore
+		// comes first: the batch, if any, starts right after it.
+		if restore != nil {
+			if err := n.cfg.RestoreSnapshot(*restore); err != nil {
+				// Carrying on would apply later entries to the wrong
+				// state and serve wrong reads.
+				panic(fmt.Sprintf("raft: %s could not restore the snapshot at index %d: %v", n.cfg.ID, restore.Index, err))
+			}
+		}
 		for _, e := range batch {
 			select {
 			case <-n.stopCh:
@@ -707,7 +867,73 @@ func (n *Node) applyLoop() {
 				n.cfg.Apply(e)
 			}
 		}
+		if len(batch) > 0 {
+			n.maybeSnapshot(batch[len(batch)-1])
+		}
 	}
+}
+
+// maybeSnapshot takes a snapshot at last, the entry just applied, once
+// SnapshotThreshold entries have been applied since the previous one. It
+// runs on the apply goroutine, so the state machine is exactly at last.
+func (n *Node) maybeSnapshot(last LogEntry) {
+	if n.cfg.Snapshots == nil {
+		return
+	}
+	n.mu.Lock()
+	due := last.Index >= n.log[0].Index+n.cfg.SnapshotThreshold
+	n.mu.Unlock()
+	if !due {
+		return
+	}
+	data, err := n.cfg.TakeSnapshot()
+	if err != nil {
+		n.logf("take snapshot at %d failed: %v", last.Index, err)
+		return
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	// A snapshot from the leader may have been installed meanwhile; it is
+	// always newer than anything applied.
+	if n.stopped || last.Index <= n.log[0].Index {
+		return
+	}
+	// Save the snapshot before compacting: until it is durable, the log
+	// is the only record of these entries. Both happen under the lock so
+	// an installed snapshot can't be overwritten by this older one.
+	if err := n.cfg.Snapshots.SaveSnapshot(Snapshot{Index: last.Index, Term: last.Term, Data: data}); err != nil {
+		n.logf("save snapshot at %d failed: %v", last.Index, err)
+		return
+	}
+	if err := n.compactLocked(last.Index, true); err != nil {
+		n.logf("compact log through %d failed: %v", last.Index, err)
+		return
+	}
+	n.logf("snapshot at index %d; log compacted", last.Index)
+}
+
+// compactLocked drops every entry through index, on disk and then in
+// memory. With keepSuffix false, every entry after index goes too: they
+// conflict with a snapshot from the leader. The entry at index (or, if
+// the log is too short, the snapshot) becomes the new sentinel.
+func (n *Node) compactLocked(index uint64, keepSuffix bool) error {
+	base := n.log[0].Index
+	var keep []LogEntry
+	sentinelTerm := uint64(0)
+	if keepSuffix {
+		keep = n.log[index-base+1:]
+		sentinelTerm = n.termAtLocked(index)
+	} else if err := n.cfg.Log.TruncateFrom(base + 1); err != nil {
+		return err
+	}
+	if err := n.cfg.Log.Compact(index); err != nil {
+		return err
+	}
+	log := make([]LogEntry, 1, len(keep)+1)
+	log[0] = LogEntry{Index: index, Term: sentinelTerm}
+	n.log = append(log, keep...)
+	return nil
 }
 
 // --- RPC handlers --------------------------------------------------------
@@ -798,27 +1024,33 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply
 	n.preVoteRound++ // abandon any pre-vote in progress
 
 	// Consistency check: we must hold the entry just before the new ones.
-	if args.PrevLogIndex > n.lastLogIndexLocked() || n.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+	// Entries at or below our snapshot are committed, so they match the
+	// leader's by definition; skip those rather than check them.
+	entries := args.Entries
+	if base := n.log[0].Index; args.PrevLogIndex < base {
+		skip := min(base-args.PrevLogIndex, uint64(len(entries)))
+		entries = entries[skip:]
+	} else if args.PrevLogIndex > n.lastLogIndexLocked() || n.termAtLocked(args.PrevLogIndex) != args.PrevLogTerm {
 		return &AppendEntriesReply{Term: n.currentTerm}, nil
 	}
 
 	// Skip entries we already have. Truncate only at a real conflict (same
 	// index, different term): a delayed, stale request whose entries all
 	// match must not cut off entries that came after it.
-	newEntries := args.Entries
-	for i, e := range args.Entries {
+	newEntries := entries
+	for i, e := range entries {
 		if e.Index > n.lastLogIndexLocked() {
-			newEntries = args.Entries[i:]
+			newEntries = entries[i:]
 			break
 		}
-		if n.log[e.Index].Term != e.Term {
+		if n.termAtLocked(e.Index) != e.Term {
 			if e.Index <= n.commitIndex {
 				panic(fmt.Sprintf("raft: %s asked to overwrite committed entry %d", n.cfg.ID, e.Index))
 			}
 			if err := n.truncateLocked(e.Index); err != nil {
 				return nil, err
 			}
-			newEntries = args.Entries[i:]
+			newEntries = entries[i:]
 			break
 		}
 		newEntries = nil
@@ -832,6 +1064,65 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply
 	lastNew := args.PrevLogIndex + uint64(len(args.Entries))
 	n.setCommitLocked(min(args.LeaderCommit, lastNew))
 	return &AppendEntriesReply{Term: n.currentTerm, Success: true}, nil
+}
+
+// HandleInstallSnapshot processes a snapshot sent by the leader to a
+// follower that needs entries the leader has compacted away.
+func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stopped {
+		return nil, ErrStopped
+	}
+	if n.cfg.Snapshots == nil {
+		return nil, errors.New("raft: snapshots are not enabled on this node")
+	}
+
+	if args.Term < n.currentTerm {
+		return &InstallSnapshotReply{Term: n.currentTerm}, nil
+	}
+	if args.Term > n.currentTerm {
+		if err := n.stepDownLocked(args.Term); err != nil {
+			return nil, err
+		}
+	}
+	if n.state == Leader {
+		panic(fmt.Sprintf("raft: %s got InstallSnapshot from %s as leader of term %d",
+			n.cfg.ID, args.LeaderID, n.currentTerm))
+	}
+	n.state = Follower
+	n.leaderID = args.LeaderID
+	n.resetElectionTimerLocked()
+	n.lastLeaderContact = time.Now()
+	n.preVoteRound++
+
+	snap := args.Snapshot
+	if snap.Index <= n.commitIndex {
+		// We already hold everything it covers, committed. Installing it
+		// would move the state machine backwards.
+		return &InstallSnapshotReply{Term: n.currentTerm}, nil
+	}
+	// Durable first: once the log is cut, the snapshot is the only record.
+	if err := n.cfg.Snapshots.SaveSnapshot(snap); err != nil {
+		return nil, err
+	}
+	// If our log holds the snapshot's last entry, everything up to it
+	// matches the leader and the entries after it can stay. Otherwise
+	// none of our log can be trusted against the snapshot.
+	keep := snap.Index <= n.lastLogIndexLocked() && n.termAtLocked(snap.Index) == snap.Term
+	if err := n.compactLocked(snap.Index, keep); err != nil {
+		return nil, err
+	}
+	n.log[0].Term = snap.Term
+	n.commitIndex = snap.Index
+	n.lastApplied = snap.Index // the apply loop restores before applying more
+	n.pendingRestore = &snap
+	select {
+	case n.applyCh <- struct{}{}:
+	default:
+	}
+	n.logf("installed snapshot at index %d from %s", snap.Index, args.LeaderID)
+	return &InstallSnapshotReply{Term: n.currentTerm}, nil
 }
 
 // --- helpers -------------------------------------------------------------
@@ -889,7 +1180,8 @@ func (n *Node) truncateLocked(index uint64) error {
 	}
 	// Clip capacity so a later append can't write into a backing array a
 	// reader may still hold.
-	n.log = n.log[:index:index]
+	i := index - n.log[0].Index
+	n.log = n.log[:i:i]
 	return nil
 }
 
@@ -901,6 +1193,10 @@ func (n *Node) candidateLogUpToDateLocked(lastIndex, lastTerm uint64) bool {
 	}
 	return lastIndex >= n.lastLogIndexLocked()
 }
+
+// termAtLocked returns the term of the entry at index, which must be
+// between the snapshot's index and the last entry.
+func (n *Node) termAtLocked(index uint64) uint64 { return n.log[index-n.log[0].Index].Term }
 
 func (n *Node) lastLogIndexLocked() uint64 { return n.log[len(n.log)-1].Index }
 func (n *Node) lastLogTermLocked() uint64  { return n.log[len(n.log)-1].Term }

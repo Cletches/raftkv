@@ -11,6 +11,7 @@ import (
 
 	"github.com/Cletches/raftkv/internal/kv"
 	"github.com/Cletches/raftkv/internal/raft"
+	"github.com/Cletches/raftkv/internal/storage"
 )
 
 type testCluster struct {
@@ -97,6 +98,16 @@ func (c *testCluster) restart(id string) {
 		c.t.Fatalf("relisten %s: %v", id, err)
 	}
 	c.start(id, lis)
+}
+
+// storedSnapshot reads the snapshot file in a node's data directory.
+func (c *testCluster) storedSnapshot(id string) raft.Snapshot {
+	c.t.Helper()
+	snap, err := storage.NewFileSnapshotStore(filepath.Join(c.dirs[id], "raft.snapshot")).LoadSnapshot()
+	if err != nil {
+		c.t.Fatalf("read %s's snapshot: %v", id, err)
+	}
+	return snap
 }
 
 func (c *testCluster) stop(id string) {

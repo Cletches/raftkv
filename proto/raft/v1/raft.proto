@@ -9,6 +9,10 @@ option go_package = "github.com/Cletches/raftkv/gen/raft/v1;raftv1";
 service Raft {
   rpc RequestVote(RequestVoteRequest) returns (RequestVoteResponse);
   rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+  // Sent instead of AppendEntries when a follower needs entries the leader
+  // has compacted into its snapshot. The whole snapshot goes in one
+  // message; see DESIGN.md, Snapshots.
+  rpc InstallSnapshot(InstallSnapshotRequest) returns (InstallSnapshotResponse);
 }
 
 message RequestVoteRequest {
@@ -45,4 +49,16 @@ message AppendEntriesRequest {
 message AppendEntriesResponse {
   uint64 term = 1;
   bool success = 2;
+}
+
+message InstallSnapshotRequest {
+  uint64 term = 1;
+  string leader_id = 2;
+  uint64 last_included_index = 3;
+  uint64 last_included_term = 4;
+  bytes data = 5;
+}
+
+message InstallSnapshotResponse {
+  uint64 term = 1;
 }

@@ -13,7 +13,8 @@ A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are
 - **No lost writes.** A write is acknowledged only after a majority of nodes have it on disk (fsynced), so it survives any 2 nodes crashing.
 - **No stale reads, without logging them.** Before answering a read, the leader confirms with a majority that it still leads (ReadIndex). A deposed or cut-off leader can't, so it never answers from old data. Reads write nothing to disk.
 - **Exactly-once retries.** The client tags each operation with a client ID and sequence number. A request retried after a timeout is applied once, not twice.
-- **Crash recovery.** Term, vote and log are written to disk before a node answers any RPC that depends on them. A restarted node rebuilds its state from its log. Log records carry a CRC32, and a torn write at the end is detected and dropped.
+- **Crash recovery.** Term, vote and log are written to disk before a node answers any RPC that depends on them. A restarted node rebuilds its state from its latest snapshot plus the log after it. Log and snapshot files carry a CRC32, and a torn write at the end of the log is detected and dropped.
+- **Bounded log.** Every 8192 applied entries, each node snapshots its state and deletes the log entries the snapshot covers. A node that falls too far behind is sent the leader's snapshot instead of the entries.
 - **Automatic failover.** When the leader dies, the others elect a new one, usually within a few hundred milliseconds. The client finds the new leader on its own.
 - **No needless elections.** A node that was cut off can't force an election when it rejoins, and a follower that loses its link to the leader can't depose it (PreVote). A leader cut off with a minority steps down within about 300 ms, so clients are redirected instead of waiting (check-quorum).
 
@@ -70,15 +71,16 @@ Or install the binaries with `go install github.com/Cletches/raftkv/cmd/...@late
 **`raftkv`** runs one node:
 
 ```sh
-raftkv -id n1 -config cluster.json [-data ./data/n1] [-v]
+raftkv -id n1 -config cluster.json [-data ./data/n1] [-snapshot-threshold 8192] [-v]
 ```
 
 | Flag | Meaning |
 | --- | --- |
 | `-id` | This node's ID, as listed in the cluster file. Required. |
 | `-config` | Cluster file. Default `cluster.json`. |
-| `-data` | Directory for this node's state and log. Default `data/<id>`. |
-| `-v` | Log elections and leadership changes. |
+| `-data` | Directory for this node's state, log and snapshot. Default `data/<id>`. |
+| `-snapshot-threshold` | Entries to apply between snapshots. Default 8192. |
+| `-v` | Log elections, leadership changes and snapshots. |
 
 **`kvctl`** is the command-line client. It finds the leader and retries on its own:
 
@@ -130,9 +132,10 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 
 - **Simulated network.** `internal/raft` runs whole clusters in one process over a fake network that drops, delays and partitions messages. A watcher fails the test the moment two nodes lead the same term (Election Safety), or two nodes apply different entries at the same index (State Machine Safety).
 - **Scenarios:** a leader crash during writes, followers catching up after a disconnect, minority and majority partitions, a three-way split with no majority, a follower that loses only its link to the leader, a rejoining node that must not raise its term, a cut-off leader stepping down on its own, a cut-off old leader whose uncommitted entries must be discarded, single-node and whole-cluster restarts from disk, no acknowledgement without a majority, and the Figure 8 commit case.
-- **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. `TestReplicationUnderChaos` does the same while writes are in flight.
-- **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose).
-- **Storage.** Round trips and corruption detection for the state file and the log, and recovery from a torn write at the end of the log.
+- **Snapshots.** Restarts from a snapshot plus the log after it; loading after a crash between the steps of taking or installing one; a follower brought back by InstallSnapshot; and a cut-off leader and follower whose uncommitted entries must give way to the majority's snapshot. In the simulated cluster a snapshot carries every entry a node applied, so a snapshot that disagrees with the committed log trips the State Machine Safety check. Over gRPC, a follower catches up through a snapshot holding a 6 MiB value, above gRPC's default 4 MiB message limit.
+- **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. Even seeds snapshot every 3 entries. `TestReplicationUnderChaos` does the same while writes are in flight and nodes restart, once with the full log and once with snapshots every 20 entries.
+- **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose). It runs twice: with the full log, and with snapshots every 25 entries.
+- **Storage.** Round trips and corruption detection for the state, log and snapshot files; compacting the log, and reopening it afterwards; recovery from a torn write at the end of the log.
 
 CI runs `gofmt`, `go vet` and `go test -race -count=3 ./...` on every push and pull request:
 
@@ -146,7 +149,7 @@ make test    # go vet + go test -race
 
 v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
 
-- **No snapshots or log compaction.** The log grows without limit, and a restart replays all of it.
+- **Snapshots are sent whole.** A snapshot travels in one gRPC message, so the encoded state must stay under 256 MiB. It is also built in memory.
 - **Fixed membership.** The node list comes from the cluster file at startup. Adding or removing nodes means restarting the cluster.
 - **Only the leader serves reads.** Followers redirect. Each read costs the leader one heartbeat round; there are no lease-based reads, which would trade that round for clock assumptions.
 - **No TLS or authentication**, and no sharding.
@@ -156,7 +159,7 @@ v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
 | Path | What it is |
 | --- | --- |
 | `internal/raft` | Election, replication, commit rule, apply loop |
-| `internal/storage` | On-disk term/vote file and CRC-checked log |
+| `internal/storage` | On-disk term/vote file, CRC-checked log, and snapshot file |
 | `internal/transport` | Raft RPCs over gRPC |
 | `internal/kv` | State machine with per-client dedupe, KV gRPC server, client |
 | `internal/server` | Wires one node together |

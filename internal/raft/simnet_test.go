@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -115,6 +116,12 @@ func (t *simTransport) RequestVote(ctx context.Context, peer string, args *Reque
 	})
 }
 
+func (t *simTransport) InstallSnapshot(ctx context.Context, peer string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	return deliver(ctx, t.net, t.from, peer, func(n *Node) (*InstallSnapshotReply, error) {
+		return n.HandleInstallSnapshot(args)
+	})
+}
+
 func (t *simTransport) AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error) {
 	return deliver(ctx, t.net, t.from, peer, func(n *Node) (*AppendEntriesReply, error) {
 		return n.HandleAppendEntries(args)
@@ -129,6 +136,7 @@ type cluster struct {
 	ids    []string
 	stores map[string]*memStable
 	logs   map[string]*memLog
+	snaps  map[string]*memSnap
 	seed   int64
 	tune   func(*Config) // adjusts every node's config; may be nil
 
@@ -139,6 +147,7 @@ type cluster struct {
 	// anyone. Two different entries at one index break State Machine Safety.
 	applied   map[string][]LogEntry
 	committed map[uint64]LogEntry
+	restores  map[string]int // snapshots each node has restored
 
 	// Election Safety monitor: the leader seen for each term.
 	leaderOf  map[uint64]string
@@ -162,8 +171,10 @@ func newClusterWith(t *testing.T, size int, seed int64, tune func(*Config)) *clu
 		net:       newSimNet(seed),
 		stores:    map[string]*memStable{},
 		logs:      map[string]*memLog{},
+		snaps:     map[string]*memSnap{},
 		applied:   map[string][]LogEntry{},
 		committed: map[uint64]LogEntry{},
+		restores:  map[string]int{},
 		// Node seeds count up from here. Spacing clusters 1000 apart keeps
 		// seed s and seed s+1 from sharing node timeouts.
 		seed:      seed * 1000,
@@ -178,6 +189,7 @@ func newClusterWith(t *testing.T, size int, seed int64, tune func(*Config)) *clu
 	for _, id := range c.ids {
 		c.stores[id] = &memStable{}
 		c.logs[id] = &memLog{}
+		c.snaps[id] = &memSnap{}
 		c.startNode(id)
 	}
 	go c.watch()
@@ -189,24 +201,31 @@ func (c *cluster) startNode(id string) {
 	c.t.Helper()
 	c.seed++
 	cfg := Config{
-		ID:        id,
-		Peers:     c.ids,
-		Transport: &simTransport{net: c.net, from: id},
-		Stable:    c.stores[id],
-		Log:       c.logs[id],
-		Apply:     func(e LogEntry) { c.onApply(id, e) },
-		Seed:      c.seed,
+		ID:              id,
+		Peers:           c.ids,
+		Transport:       &simTransport{net: c.net, from: id},
+		Stable:          c.stores[id],
+		Log:             c.logs[id],
+		Snapshots:       c.snaps[id],
+		Apply:           func(e LogEntry) { c.onApply(id, e) },
+		TakeSnapshot:    func() ([]byte, error) { return c.takeSnapshot(id) },
+		RestoreSnapshot: func(s Snapshot) error { return c.restoreSnapshot(id, s) },
+		Seed:            c.seed,
 	}
 	if c.tune != nil {
 		c.tune(&cfg)
 	}
+	// The state machine is rebuilt from the snapshot (inside NewNode) and
+	// the log, so clear it first.
+	c.mu.Lock()
+	c.applied[id] = nil
+	c.mu.Unlock()
 	n, err := NewNode(cfg)
 	if err != nil {
 		c.t.Fatalf("NewNode(%s): %v", id, err)
 	}
 	c.mu.Lock()
 	c.nodes[id] = n
-	c.applied[id] = nil // the state machine is rebuilt from the log
 	c.mu.Unlock()
 	c.net.mu.Lock()
 	c.net.nodes[id] = n
@@ -426,6 +445,47 @@ func (c *cluster) onApply(id string, e LogEntry) {
 	}
 	c.committed[e.Index] = e
 	c.applied[id] = append(c.applied[id], e)
+}
+
+// The test state machine is the list of entries a node has applied, so a
+// snapshot is that whole list. Restoring one checks every entry in it
+// against what other nodes applied, so a snapshot that disagrees with the
+// committed log breaks State Machine Safety just as a wrong Apply would.
+func (c *cluster) takeSnapshot(id string) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return json.Marshal(c.applied[id])
+}
+
+func (c *cluster) restoreSnapshot(id string, s Snapshot) error {
+	var entries []LogEntry
+	if err := json.Unmarshal(s.Data, &entries); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if uint64(len(entries)) != s.Index && c.violation == "" {
+		c.violation = fmt.Sprintf("%s restored a snapshot at index %d holding %d entries", id, s.Index, len(entries))
+	}
+	for i, e := range entries {
+		if e.Index != uint64(i+1) && c.violation == "" {
+			c.violation = fmt.Sprintf("%s restored a snapshot with entry %d at position %d", id, e.Index, i+1)
+		}
+		if prev, ok := c.committed[e.Index]; ok && (prev.Term != e.Term || string(prev.Command) != string(e.Command)) && c.violation == "" {
+			c.violation = fmt.Sprintf("State Machine Safety: %s restored index %d as term %d %q, applied elsewhere as term %d %q",
+				id, e.Index, e.Term, e.Command, prev.Term, prev.Command)
+		}
+		c.committed[e.Index] = e
+	}
+	c.applied[id] = entries
+	c.restores[id]++
+	return nil
+}
+
+func (c *cluster) restoreCount(id string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.restores[id]
 }
 
 // appliedCmds returns the non-empty commands a node has applied, in order.

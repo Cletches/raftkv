@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/Cletches/raftkv/internal/raft"
@@ -25,6 +26,11 @@ import (
 // start of the first conflicting record. On open, the first record that is
 // short or fails its checksum is treated as a torn write from a crash: it
 // and everything after it are cut off.
+//
+// The first record is entry 1 until a snapshot compacts the log. Compact
+// writes the surviving records to a new file and renames it over the old
+// one, so after a crash the file holds either the old log or the new one.
+// Logs written before compaction existed load unchanged.
 const (
 	recordHeader  = 8
 	recordBodyMin = 16
@@ -35,9 +41,11 @@ const (
 // TruncateFrom is fsynced before it returns.
 type FileLogStore struct {
 	mu      sync.Mutex
+	path    string
 	f       *os.File
-	offsets []int64 // offsets[i] is where entry i+1 starts
+	offsets []int64 // offsets[i] is where entry first+i starts
 	size    int64
+	first   uint64 // index of the first stored entry (next, if none)
 	next    uint64 // index the next appended entry must have
 }
 
@@ -50,7 +58,7 @@ func OpenFileLogStore(path string) (*FileLogStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storage: open log: %w", err)
 	}
-	s := &FileLogStore{f: f, next: 1}
+	s := &FileLogStore{path: path, f: f, first: 1, next: 1}
 	if err := s.scan(); err != nil {
 		f.Close()
 		return nil, err
@@ -77,7 +85,12 @@ func (s *FileLogStore) scan() error {
 		if crc32.Checksum(body, crcTable) != binary.LittleEndian.Uint32(hdr[4:]) {
 			break
 		}
-		if idx := binary.LittleEndian.Uint64(body[0:]); idx != s.next {
+		idx := binary.LittleEndian.Uint64(body[0:])
+		if len(s.offsets) == 0 && idx >= 1 {
+			// A compacted log starts wherever its first record says.
+			s.first, s.next = idx, idx
+		}
+		if idx != s.next {
 			return fmt.Errorf("%w: log record at offset %d has index %d, want %d", ErrCorrupt, off, idx, s.next)
 		}
 		s.offsets = append(s.offsets, off)
@@ -100,7 +113,7 @@ func (s *FileLogStore) scan() error {
 	return nil
 }
 
-// Load returns every entry, starting at index 1.
+// Load returns every stored entry, in index order.
 func (s *FileLogStore) Load() ([]raft.LogEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -173,7 +186,8 @@ func (s *FileLogStore) Append(entries []raft.LogEntry) error {
 }
 
 // TruncateFrom deletes the entry at index and every entry after it, then
-// fsyncs. Truncating past the end is a no-op.
+// fsyncs. Truncating past the end is a no-op. Entries already compacted
+// away can't be truncated.
 func (s *FileLogStore) TruncateFrom(index uint64) error {
 	if index == 0 {
 		return errors.New("storage: cannot truncate the sentinel entry")
@@ -183,16 +197,91 @@ func (s *FileLogStore) TruncateFrom(index uint64) error {
 	if index >= s.next {
 		return nil
 	}
-	off := s.offsets[index-1]
+	if index < s.first {
+		return fmt.Errorf("storage: truncate from %d, but the log was compacted through %d", index, s.first-1)
+	}
+	off := s.offsets[index-s.first]
 	if err := s.f.Truncate(off); err != nil {
 		return fmt.Errorf("storage: truncate log: %w", err)
 	}
 	if err := s.f.Sync(); err != nil {
 		return fmt.Errorf("storage: fsync log: %w", err)
 	}
-	s.offsets = s.offsets[:index-1]
+	s.offsets = s.offsets[:index-s.first]
 	s.size = off
 	s.next = index
+	return nil
+}
+
+// Compact deletes every entry with an index at or below through. If that
+// leaves entries, they are copied to a new file that is fsynced and renamed
+// over the old one. If it leaves none, the file is emptied and the next
+// Append starts at through+1. That position lives only in memory: a
+// reopened empty log starts at 1 again until Compact is called (see
+// raft.LogStore).
+func (s *FileLogStore) Compact(through uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case through < s.first:
+		return nil // nothing stored at or below through
+	case through >= s.next-1:
+		// Every entry goes.
+		if len(s.offsets) > 0 {
+			if err := s.f.Truncate(0); err != nil {
+				return fmt.Errorf("storage: compact log: %w", err)
+			}
+			if err := s.f.Sync(); err != nil {
+				return fmt.Errorf("storage: fsync log: %w", err)
+			}
+		}
+		s.offsets, s.size = nil, 0
+		s.next = max(s.next, through+1)
+		s.first = s.next
+		return nil
+	}
+
+	// Keep the entries after through: copy them to a new file.
+	start := s.offsets[through+1-s.first]
+	tail := make([]byte, s.size-start)
+	if _, err := s.f.ReadAt(tail, start); err != nil {
+		return fmt.Errorf("storage: read log for compaction: %w", err)
+	}
+	dir := filepath.Dir(s.path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(s.path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("storage: create temp: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if _, err := tmp.Write(tail); err != nil {
+		tmp.Close()
+		return fmt.Errorf("storage: write compacted log: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("storage: fsync compacted log: %w", err)
+	}
+	if err := os.Rename(tmpName, s.path); err != nil {
+		tmp.Close()
+		return fmt.Errorf("storage: rename compacted log: %w", err)
+	}
+	if err := syncDir(dir); err != nil {
+		tmp.Close()
+		return err
+	}
+	// The renamed file is the log now. Keep using the handle we wrote it
+	// with; the old file is gone once its handle closes.
+	s.f.Close()
+	s.f = tmp
+	kept := s.offsets[through+1-s.first:]
+	offsets := make([]int64, len(kept))
+	for i, off := range kept {
+		offsets[i] = off - start
+	}
+	s.offsets = offsets
+	s.size -= start
+	s.first = through + 1
 	return nil
 }
 

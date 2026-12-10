@@ -1,6 +1,5 @@
-// Package storage holds raftkv's on-disk formats. Stage 1 has the state
-// file, which stores the current term and vote. The log file comes in
-// stage 2.
+// Package storage holds raftkv's on-disk formats: the state file (current
+// term and vote), the log file, and the snapshot file.
 package storage
 
 import (
@@ -30,10 +29,10 @@ const (
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
-// ErrCorrupt means the state file exists but fails its checksum or format
-// check. The node must not start on a corrupt file: guessing a term or vote
-// could break Election Safety.
-var ErrCorrupt = errors.New("storage: corrupt state file")
+// ErrCorrupt means a state, log or snapshot file exists but fails its
+// checksum or format check. The node must not start on a corrupt file:
+// guessing a term, a vote or the data could break Raft's safety rules.
+var ErrCorrupt = errors.New("storage: corrupt file")
 
 // FileStateStore keeps the term and vote in one small file. Each save writes
 // a temp file, fsyncs it, renames it over the old file, then fsyncs the
@@ -72,16 +71,22 @@ func (s *FileStateStore) SaveState(term uint64, votedFor string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return writeFileAtomic(s.path, encodeState(term, votedFor))
+}
 
-	dir := filepath.Dir(s.path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(s.path)+".tmp-*")
+// writeFileAtomic replaces the file at path with data: it writes a temp
+// file in the same directory, fsyncs it, renames it over path, then fsyncs
+// the directory. A crash leaves either the old file or the new one.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("storage: create temp: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName) // no-op after a successful rename
 
-	if _, err := tmp.Write(encodeState(term, votedFor)); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return fmt.Errorf("storage: write temp: %w", err)
 	}
@@ -92,7 +97,7 @@ func (s *FileStateStore) SaveState(term uint64, votedFor string) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("storage: close temp: %w", err)
 	}
-	if err := os.Rename(tmpName, s.path); err != nil {
+	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("storage: rename: %w", err)
 	}
 	return syncDir(dir)

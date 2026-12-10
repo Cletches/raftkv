@@ -23,8 +23,9 @@ type session struct {
 }
 
 // StateMachine is the in-memory map plus the per-client dedupe table. It is
-// not safe for concurrent use: the Raft apply loop is its only caller. It
-// is never persisted; a restarted node rebuilds it by re-applying the log.
+// not safe for concurrent use: the Raft apply loop is its only caller. A
+// restarted node rebuilds it from its latest snapshot (see Snapshot and
+// RestoreStateMachine) and then re-applies the log after it.
 type StateMachine struct {
 	data     map[string][]byte
 	sessions map[string]session
@@ -73,6 +74,39 @@ func (s *StateMachine) Apply(cmd *kvv1.Command) Result {
 func (s *StateMachine) Get(key string) Result {
 	v, ok := s.data[key]
 	return Result{Found: ok, Value: v}
+}
+
+// Snapshot encodes the whole state machine, dedupe table included.
+func (s *StateMachine) Snapshot() ([]byte, error) {
+	snap := &kvv1.StateSnapshot{
+		Data:     s.data,
+		Sessions: make(map[string]*kvv1.Session, len(s.sessions)),
+	}
+	for id, sess := range s.sessions {
+		snap.Sessions[id] = &kvv1.Session{Seq: sess.seq, Found: sess.result.Found, Value: sess.result.Value}
+	}
+	// Deterministic, so equal states give equal bytes.
+	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(snap)
+	if err != nil {
+		return nil, fmt.Errorf("kv: encode snapshot: %w", err)
+	}
+	return b, nil
+}
+
+// RestoreStateMachine decodes a state machine from Snapshot's output.
+func RestoreStateMachine(b []byte) (*StateMachine, error) {
+	snap := &kvv1.StateSnapshot{}
+	if err := proto.Unmarshal(b, snap); err != nil {
+		return nil, fmt.Errorf("kv: decode snapshot: %w", err)
+	}
+	s := NewStateMachine()
+	for k, v := range snap.GetData() {
+		s.data[k] = v
+	}
+	for id, sess := range snap.GetSessions() {
+		s.sessions[id] = session{seq: sess.GetSeq(), result: Result{Found: sess.GetFound(), Value: sess.GetValue()}}
+	}
+	return s, nil
 }
 
 // Len reports how many keys are stored.

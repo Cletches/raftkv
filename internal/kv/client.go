@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	kvv1 "github.com/Cletches/raftkv/gen/kv/v1"
+	"github.com/Cletches/raftkv/internal/transport"
 )
 
 // DefaultAttemptTimeout bounds one try against one node.
@@ -143,7 +144,10 @@ func (c *Client) stub(id string) (kvv1.KVClient, error) {
 	if !ok {
 		return nil, fmt.Errorf("kv: unknown node %q", id)
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// Raise the receive limit to match the servers', so a Get can return
+	// a value larger than gRPC's default 4 MiB.
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(transport.MaxMessageSize)))
 	if err != nil {
 		return nil, fmt.Errorf("kv: dial %s: %w", id, err)
 	}
