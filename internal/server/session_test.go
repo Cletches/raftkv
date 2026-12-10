@@ -36,28 +36,39 @@ func (c *testCluster) waitSessions(t *testing.T, want int) {
 // a client whose session expired gets a new one without the caller
 // noticing.
 func TestSessionsExpireClusterWide(t *testing.T) {
-	const ttl = 300 * time.Millisecond
+	// Long enough that the two clients' first writes land well within it,
+	// even on a loaded CI machine: each opens its session through the log
+	// first, and the first one also raises the cluster version.
+	const ttl = time.Second
 	c := startClusterSessions(t, 3, nil, nil, ttl)
 
 	idle := c.client()
 	if err := idle.Put(ctx(t, 10*time.Second), "a", []byte("1")); err != nil {
 		t.Fatal(err)
 	}
+	idleUsed := time.Now()
 	busy := c.client()
 	if err := busy.Put(ctx(t, 10*time.Second), "b", []byte("1")); err != nil {
 		t.Fatal(err)
 	}
 	c.waitSessions(t, 2)
 
-	// Expiry rides on writes, so keep one client writing past the TTL.
-	deadline := time.Now().Add(3 * ttl)
-	for time.Now().Before(deadline) {
+	// Expiry rides on writes, so keep one client writing until the idle
+	// session is gone everywhere.
+	waitFor(t, 10*ttl, func() bool {
 		if err := busy.Put(ctx(t, 10*time.Second), "b", []byte("2")); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(ttl / 10)
+		for _, n := range c.sessionCounts() {
+			if n != 1 {
+				return false
+			}
+		}
+		return true
+	}, "the idle session to expire on every node; have %v", c.sessionCounts())
+	if since := time.Since(idleUsed); since < ttl {
+		t.Fatalf("the idle session expired %v after its last use, before the %v TTL", since, ttl)
 	}
-	c.waitSessions(t, 1)
 
 	// The idle client's next write renews its session transparently.
 	if err := idle.Put(ctx(t, 10*time.Second), "a", []byte("2")); err != nil {
