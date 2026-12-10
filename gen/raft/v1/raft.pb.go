@@ -414,7 +414,12 @@ type InstallSnapshotRequest struct {
 	Data              []byte                 `protobuf:"bytes,5,opt,name=data,proto3" json:"data,omitempty"`
 	// The configuration as of last_included_index, encoded by
 	// raft.EncodeMembership. Empty from a leader older than v1.4.
-	Membership    []byte `protobuf:"bytes,6,opt,name=membership,proto3" json:"membership,omitempty"`
+	Membership []byte `protobuf:"bytes,6,opt,name=membership,proto3" json:"membership,omitempty"`
+	// For InstallSnapshotChunk: where data starts in the snapshot's data,
+	// the length of all of it, and whether more pieces follow.
+	Offset        uint64 `protobuf:"varint,7,opt,name=offset,proto3" json:"offset,omitempty"`
+	Size          uint64 `protobuf:"varint,8,opt,name=size,proto3" json:"size,omitempty"`
+	More          bool   `protobuf:"varint,9,opt,name=more,proto3" json:"more,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -489,6 +494,27 @@ func (x *InstallSnapshotRequest) GetMembership() []byte {
 		return x.Membership
 	}
 	return nil
+}
+
+func (x *InstallSnapshotRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetMore() bool {
+	if x != nil {
+		return x.More
+	}
+	return false
 }
 
 type InstallSnapshotResponse struct {
@@ -659,7 +685,7 @@ const file_proto_raft_v1_raft_proto_rawDesc = "" +
 	"\rleader_commit\x18\x06 \x01(\x04R\fleaderCommit\"E\n" +
 	"\x15AppendEntriesResponse\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x18\n" +
-	"\asuccess\x18\x02 \x01(\bR\asuccess\"\xdb\x01\n" +
+	"\asuccess\x18\x02 \x01(\bR\asuccess\"\x9b\x02\n" +
 	"\x16InstallSnapshotRequest\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12.\n" +
@@ -668,7 +694,10 @@ const file_proto_raft_v1_raft_proto_rawDesc = "" +
 	"\x04data\x18\x05 \x01(\fR\x04data\x12\x1e\n" +
 	"\n" +
 	"membership\x18\x06 \x01(\fR\n" +
-	"membership\"-\n" +
+	"membership\x12\x16\n" +
+	"\x06offset\x18\a \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04size\x18\b \x01(\x04R\x04size\x12\x12\n" +
+	"\x04more\x18\t \x01(\bR\x04more\"-\n" +
 	"\x17InstallSnapshotResponse\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\"D\n" +
 	"\x11TimeoutNowRequest\x12\x12\n" +
@@ -678,11 +707,12 @@ const file_proto_raft_v1_raft_proto_rawDesc = "" +
 	"\x04term\x18\x01 \x01(\x04R\x04term*9\n" +
 	"\tEntryType\x12\x15\n" +
 	"\x11ENTRY_TYPE_NORMAL\x10\x00\x12\x15\n" +
-	"\x11ENTRY_TYPE_CONFIG\x10\x012\xbd\x02\n" +
+	"\x11ENTRY_TYPE_CONFIG\x10\x012\x98\x03\n" +
 	"\x04Raft\x12H\n" +
 	"\vRequestVote\x12\x1b.raft.v1.RequestVoteRequest\x1a\x1c.raft.v1.RequestVoteResponse\x12N\n" +
 	"\rAppendEntries\x12\x1d.raft.v1.AppendEntriesRequest\x1a\x1e.raft.v1.AppendEntriesResponse\x12T\n" +
-	"\x0fInstallSnapshot\x12\x1f.raft.v1.InstallSnapshotRequest\x1a .raft.v1.InstallSnapshotResponse\x12E\n" +
+	"\x0fInstallSnapshot\x12\x1f.raft.v1.InstallSnapshotRequest\x1a .raft.v1.InstallSnapshotResponse\x12Y\n" +
+	"\x14InstallSnapshotChunk\x12\x1f.raft.v1.InstallSnapshotRequest\x1a .raft.v1.InstallSnapshotResponse\x12E\n" +
 	"\n" +
 	"TimeoutNow\x12\x1a.raft.v1.TimeoutNowRequest\x1a\x1b.raft.v1.TimeoutNowResponseB/Z-github.com/Cletches/raftkv/gen/raft/v1;raftv1b\x06proto3"
 
@@ -718,13 +748,15 @@ var file_proto_raft_v1_raft_proto_depIdxs = []int32{
 	1, // 2: raft.v1.Raft.RequestVote:input_type -> raft.v1.RequestVoteRequest
 	4, // 3: raft.v1.Raft.AppendEntries:input_type -> raft.v1.AppendEntriesRequest
 	6, // 4: raft.v1.Raft.InstallSnapshot:input_type -> raft.v1.InstallSnapshotRequest
-	8, // 5: raft.v1.Raft.TimeoutNow:input_type -> raft.v1.TimeoutNowRequest
-	2, // 6: raft.v1.Raft.RequestVote:output_type -> raft.v1.RequestVoteResponse
-	5, // 7: raft.v1.Raft.AppendEntries:output_type -> raft.v1.AppendEntriesResponse
-	7, // 8: raft.v1.Raft.InstallSnapshot:output_type -> raft.v1.InstallSnapshotResponse
-	9, // 9: raft.v1.Raft.TimeoutNow:output_type -> raft.v1.TimeoutNowResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
+	6, // 5: raft.v1.Raft.InstallSnapshotChunk:input_type -> raft.v1.InstallSnapshotRequest
+	8, // 6: raft.v1.Raft.TimeoutNow:input_type -> raft.v1.TimeoutNowRequest
+	2, // 7: raft.v1.Raft.RequestVote:output_type -> raft.v1.RequestVoteResponse
+	5, // 8: raft.v1.Raft.AppendEntries:output_type -> raft.v1.AppendEntriesResponse
+	7, // 9: raft.v1.Raft.InstallSnapshot:output_type -> raft.v1.InstallSnapshotResponse
+	7, // 10: raft.v1.Raft.InstallSnapshotChunk:output_type -> raft.v1.InstallSnapshotResponse
+	9, // 11: raft.v1.Raft.TimeoutNow:output_type -> raft.v1.TimeoutNowResponse
+	7, // [7:12] is the sub-list for method output_type
+	2, // [2:7] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name
 	2, // [2:2] is the sub-list for extension extendee
 	0, // [0:2] is the sub-list for field type_name

@@ -17,12 +17,17 @@ const (
 	DefaultRPCTimeout         = 100 * time.Millisecond
 
 	DefaultMaxEntriesPerAppend = 256
+	DefaultMaxAppendBytes      = 4 << 20
 
 	// DefaultSnapshotThreshold is how many entries are applied between
 	// snapshots. DefaultMinTransferRate is the slowest link speed, in
 	// bytes per second, that entries and snapshots are given time for.
 	DefaultSnapshotThreshold = 8192
 	DefaultMinTransferRate   = 1 << 20
+
+	// DefaultSnapshotChunkSize is how much snapshot data one
+	// InstallSnapshot RPC carries (DESIGN.md, Snapshots).
+	DefaultSnapshotChunkSize = 4 << 20
 )
 
 // Config describes one node.
@@ -73,6 +78,10 @@ type Config struct {
 	// snapshot before the next is taken and the log compacted. Zero means
 	// DefaultSnapshotThreshold.
 	SnapshotThreshold uint64
+	// SnapshotChunkSize is how many bytes of snapshot data one
+	// InstallSnapshot RPC carries. A snapshot larger than this goes in
+	// pieces. Zero means DefaultSnapshotChunkSize.
+	SnapshotChunkSize int
 	// MinTransferRate, in bytes per second, sizes the timeout of an RPC
 	// that carries data (AppendEntries with entries, InstallSnapshot):
 	// RPCTimeout plus the time to send the payload at this rate. Votes and
@@ -82,6 +91,10 @@ type Config struct {
 	// MaxEntriesPerAppend caps the entries in one AppendEntries call.
 	// Zero means DefaultMaxEntriesPerAppend.
 	MaxEntriesPerAppend int
+	// MaxAppendBytes caps the command bytes in one AppendEntries call,
+	// though one entry always goes, however large. Zero means
+	// DefaultMaxAppendBytes.
+	MaxAppendBytes int
 
 	// Zero values fall back to the defaults above.
 	ElectionTimeoutMin time.Duration
@@ -151,6 +164,12 @@ func (c *Config) withDefaults() (Config, error) {
 	if out.MaxEntriesPerAppend == 0 {
 		out.MaxEntriesPerAppend = DefaultMaxEntriesPerAppend
 	}
+	if out.MaxAppendBytes < 0 {
+		return out, fmt.Errorf("raft: MaxAppendBytes must not be negative, got %d", out.MaxAppendBytes)
+	}
+	if out.MaxAppendBytes == 0 {
+		out.MaxAppendBytes = DefaultMaxAppendBytes
+	}
 	if out.ElectionTimeoutMin == 0 {
 		out.ElectionTimeoutMin = DefaultElectionTimeoutMin
 	}
@@ -165,6 +184,12 @@ func (c *Config) withDefaults() (Config, error) {
 	}
 	if out.SnapshotThreshold == 0 {
 		out.SnapshotThreshold = DefaultSnapshotThreshold
+	}
+	if out.SnapshotChunkSize < 0 {
+		return out, fmt.Errorf("raft: SnapshotChunkSize must not be negative, got %d", out.SnapshotChunkSize)
+	}
+	if out.SnapshotChunkSize == 0 {
+		out.SnapshotChunkSize = DefaultSnapshotChunkSize
 	}
 	if out.MinTransferRate < 0 {
 		return out, fmt.Errorf("raft: MinTransferRate must not be negative, got %d", out.MinTransferRate)

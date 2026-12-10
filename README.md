@@ -15,7 +15,7 @@ A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are
 - **Exactly-once retries.** The client opens a session through the log and tags each write with a sequence number. A request retried after a timeout is applied once, not twice.
 - **Bounded session table.** Sessions idle for an hour (`-session-ttl`) expire, on every node at the same log position, so the dedupe table doesn't grow with every client that ever connected. A client whose session expired opens a new one on its own; if a timed-out attempt may already have been applied, it reports `ErrSessionExpired` instead of guessing.
 - **Crash recovery.** Term, vote and log are written to disk before a node answers any RPC that depends on them. A restarted node rebuilds its state from its latest snapshot plus the log after it. Log and snapshot files carry a CRC32, and a torn write at the end of the log is detected and dropped.
-- **Bounded log.** Every 8192 applied entries, each node snapshots its state and deletes the log entries the snapshot covers. A node that falls too far behind is sent the leader's snapshot instead of the entries.
+- **Bounded log.** Every 8192 applied entries, each node snapshots its state and deletes the log entries the snapshot covers. A node that falls too far behind is sent the leader's snapshot instead of the entries, in 4 MiB pieces streamed from and to disk, so the store's size isn't limited by message size.
 - **Automatic failover.** When the leader dies, the others elect a new one, usually within a few hundred milliseconds. The client finds the new leader on its own.
 - **Online membership changes.** Servers can be added and removed one at a time while the cluster keeps serving. A new server joins as a non-voter and becomes a voter only once it has caught up, so it never weakens the majority.
 - **Planned leader changes.** Leadership can be handed to a chosen node in about one round trip, instead of waiting out an election timeout. A leader that removes itself hands over the same way.
@@ -186,11 +186,23 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
   - A member that is down blocks the first raise, but not later requests.
 
   Breaking each rule on purpose fails a test. Checked by hand against a real v1.6.0 node: it blocks `add-server`, and removing it lets the cluster reach version 1.
-- **Snapshots.** Restarts from a snapshot plus the log after it; loading after a crash between the steps of taking or installing one; a follower brought back by InstallSnapshot; and a cut-off leader and follower whose uncommitted entries must give way to the majority's snapshot. In the simulated cluster a snapshot carries every entry a node applied, so a snapshot that disagrees with the committed log trips the State Machine Safety check. Over gRPC, a follower catches up through a snapshot holding a 6 MiB value, above gRPC's default 4 MiB message limit.
+- **Snapshots.** Restarts from a snapshot plus the log after it; loading after a crash between the steps of taking or installing one; a follower brought back by InstallSnapshot; and a cut-off leader and follower whose uncommitted entries must give way to the majority's snapshot. In the simulated cluster a snapshot carries every entry a node applied, so a snapshot that disagrees with the committed log trips the State Machine Safety check. Snapshots in those tests, and in the chaos and linearizability runs, go in small pieces, so partitions and leader changes cut transfers off midway.
+- **Snapshots in pieces.**
+  - A follower stores nothing until the last piece, and refuses pieces out of order or of another snapshot.
+  - A short snapshot is refused, and so is one already passed by the log mid-transfer.
+  - A lost piece restarts the send after a second.
+  - A reply from a later term stops the send at once.
+  - Stopping a node discards a half-received snapshot.
+  - A node that takes only whole snapshots gets one whole.
+  - Follower catch-up batches are capped by bytes.
+  - On disk: a snapshot written in pieces stays invisible until it is committed, survives an abort or a crash, and fails if its size is wrong; reading in pieces checks the checksum first.
+  - Over gRPC: a 6 MiB snapshot reaches a follower in pieces, and a node older than v1.8 gets whole snapshots.
+
+  Breaking each rule on purpose fails a test. Checked by hand: a follower caught up from a 286 MB snapshot, beyond the old 256 MiB limit, within 2 seconds on loopback.
 - **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. Even seeds snapshot every 3 entries. `TestReplicationUnderChaos` does the same while writes are in flight and nodes restart, once with the full log and once with snapshots every 20 entries.
 - **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose). It runs twice: with the full log, and with snapshots every 25 entries.
 - **Storage.** Round trips and corruption detection for the state, log and snapshot files; compacting the log, and reopening it afterwards; recovery from a torn write at the end of the log.
-- **Fuzzing.** The state, snapshot, log and membership decoders, the KV snapshot decoder, and the apply path get arbitrary bytes. They must reject bad input cleanly or accept it exactly: what decodes must re-encode to something that decodes the same, and a log must scan the same way after its torn tail is cut.
+- **Fuzzing.** The state, snapshot, log and membership decoders, reading a snapshot file in pieces (which must accept exactly what reading it whole accepts), the KV snapshot decoder, and the apply path get arbitrary bytes. They must reject bad input cleanly or accept it exactly: what decodes must re-encode to something that decodes the same, and a log must scan the same way after its torn tail is cut.
 
 CI runs `gofmt`, `go vet`, `staticcheck`, `go test -race -count=3 ./...` and 10 seconds of fuzzing per target on every push and pull request:
 
@@ -206,7 +218,7 @@ make fuzz    # each fuzz target for 30s; FUZZTIME=2m to change
 
 v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
 
-- **Snapshots are sent whole.** A snapshot travels in one gRPC message, so the encoded state must stay under 256 MiB. It is also built in memory.
+- **The state lives in memory.** The whole store, and a snapshot of it while one is taken or restored, must fit in each node's memory. One value must stay under 256 MiB, the gRPC message limit. A node older than v1.8 can only take snapshots under that limit too.
 - **Membership changes go one server at a time.**
 - **Upgrades are checked only by a v1.7 leader.** While an older node leads, nothing stops a membership change or a session with older members present, as before v1.7. Downgrading a node below the cluster version is not supported.
 - **Only the leader serves reads.** Followers redirect. Each read costs the leader one heartbeat round; there are no lease-based reads, which would trade that round for clock assumptions.

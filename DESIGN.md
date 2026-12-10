@@ -160,20 +160,31 @@ The in-memory log keeps a sentinel at position 0 holding the snapshot's index an
 - The log holds the snapshot's last entry with a different term (a crash while installing a leader's snapshot, below): every entry goes, because the later ones came from a log the leader overruled.
 - The log starts after the snapshot's index + 1, or after entry 1 with no snapshot: something was lost, and the node refuses to start.
 
-**Sending a snapshot.** When a follower's `nextIndex` falls at or below the leader's snapshot index, the leader sends InstallSnapshot instead of AppendEntries. It carries the term, the leader's ID and the whole snapshot. The follower:
+**Sending a snapshot.** When a follower's `nextIndex` falls at or below the leader's snapshot index, the leader sends InstallSnapshot instead of AppendEntries. Since v1.8 a snapshot goes in pieces of 4 MiB (`Config.SnapshotChunkSize`), one RPC each, in order (thesis, section 5.1, Figure 5.3). Every piece carries the term, the leader's ID, the snapshot's index, term and membership, the piece's offset in the data, the data's total size, and whether more pieces follow. A snapshot that fits in one piece goes in the plain `InstallSnapshot` RPC; larger ones use `InstallSnapshotChunk`.
 
-1. Applies the usual term rules: refuse a stale term; step down for a newer one; treat it as contact from the leader.
-2. Ignores a snapshot at or below its own `commitIndex`: it already has that state, and installing it would move the state machine backwards.
-3. Saves the snapshot durably, then compacts its log. If it holds the snapshot's last entry with the same term, the entries after it match the leader's and are kept. Otherwise its whole log is discarded.
-4. Sets `commitIndex` and `lastApplied` to the snapshot's index and hands the image to its apply goroutine, which restores the state machine before applying anything later.
+The leader reads each piece from its snapshot file as it goes, after checking the file's checksum, so it never holds a whole snapshot in memory to send it. It waits for each piece's reply before sending the next. A reply in its term counts as contact from the follower; a reply from a later term, or losing leadership, stops the send. If a piece fails, the send stops, and the next one starts over from the beginning, no sooner than a second later. Each try reads the whole snapshot from disk, so a follower that keeps failing doesn't cost one every heartbeat.
+
+The follower:
+
+1. Applies the usual term rules to every piece: refuse a stale term; step down for a newer one; treat it as contact from the leader. A long transfer is a stream of leader contact, so it never sets off an election.
+2. Ignores a snapshot at or below its own `commitIndex`: it already has that state, and installing it would move the state machine backwards. This is checked on every piece, so a follower that the log brings that far mid-transfer drops the snapshot it was receiving.
+3. Writes the pieces to a temporary file (`raft.snapshot.incoming`) as they arrive. A piece at offset 0 starts a new snapshot and discards any partial one. Any other piece must continue the snapshot being received exactly (same index and term, the next offset), or it is refused and the leader starts over. Nothing replaces the stored snapshot until the last piece arrives and the size matches. Then the file gets its checksum, is fsynced, and is renamed over the snapshot. A crash before then leaves the old snapshot in place.
+4. Compacts its log. If it holds the snapshot's last entry with the same term, the entries after it match the leader's and are kept. Otherwise its whole log is discarded.
+5. Sets `commitIndex` and `lastApplied` to the snapshot's index and hands the image to its apply goroutine, which restores the state machine before applying anything later.
 
 A reply in the leader's term counts like an AppendEntries reply: it confirms reads, satisfies check-quorum, and moves `matchIndex` and `nextIndex` past the snapshot. A delayed AppendEntries that starts inside what a follower has already compacted is accepted: those entries are committed, so they match by definition and are skipped.
 
 **Unreachable followers.** Sending a snapshot follows the flow-control rules for transfers (see Flow control): a timeout scaled to its size, at most one in flight per follower, sent only to a follower that answered within the last 300 ms, and cancelled if the follower goes quiet. Alongside it, and instead of it for a follower that isn't answering, the leader sends heartbeats from just after the snapshot. If the follower already holds the snapshot's last entry, the heartbeat succeeds and no snapshot is needed.
 
+**Older followers.** Nodes from v1.7 and earlier take snapshots only whole, in one message. To them `InstallSnapshotChunk` is "unimplemented". The leader then sends that follower whole snapshots, read into memory, as before v1.8. Those are still limited to one gRPC message (256 MiB), so an older follower behind a larger snapshot can't catch up until it is upgraded. Sending pieces needs only the receiver to be new, so no cluster version is involved.
+
+**AppendEntries batches** are capped at 4 MiB of commands (`Config.MaxAppendBytes`) as well as 256 entries, so a follower catching up through a run of large entries never gets a message near the transport's limit. One entry always goes, however large.
+
 **Costs and limits.**
 
-- A snapshot is held in memory and sent in one gRPC message. Nodes accept messages up to 256 MiB, so the state machine's encoded size must stay under that. Chunked transfer (thesis, section 5.1) is not implemented.
+- The state machine lives in memory, and its image does too while it is taken (`TakeSnapshot` returns bytes) or restored (the follower reads the received file back to hand it over). Sending and receiving don't add another whole copy.
+- One value, and so one log entry, must still fit in a gRPC message: under 256 MiB.
+- Pieces go one at a time, each waiting for its reply, so a transfer over a slow, long link is bound by round trips. 4 MiB pieces keep that to one round trip per 4 MiB.
 - Saving a snapshot and compacting happen while holding the node's lock, so a large snapshot briefly delays heartbeats and RPC handling. Doing it outside the lock would let an older local snapshot overwrite a newer one installed from the leader.
 - **Upgrading.** Nodes from v1.2 and earlier don't implement InstallSnapshot. Logs from earlier versions load unchanged, but a v1.2 follower that falls behind a v1.3 leader's snapshot can't catch up until it is upgraded. Upgrade every node before the logs reach the snapshot threshold.
 
@@ -353,7 +364,7 @@ Decided 2026-12-03:
 | Cluster size | Starts at 5 nodes, which tolerates 2 failures; changeable since membership changes |
 | Reads | Through the log in v1.0.0; ReadIndex since (see Reads) |
 | Disruptive elections | PreVote and check-quorum, both on by default (added after v1.1.0) |
-| Log growth | Snapshots every 8192 applied entries, sent whole in one InstallSnapshot RPC (added after v1.2.0) |
+| Log growth | Snapshots every 8192 applied entries (added after v1.2.0), sent in 4 MiB pieces (since v1.8; whole in one RPC before) |
 | Membership | One server at a time; new servers join as non-voters and become voters once caught up (added after v1.3.0) |
 | Leadership transfer | TimeoutNow to a caught-up voter, which skips PreVote; writes pause for at most an election timeout (added after v1.4.0) |
 | Client sessions | Registered through the log and expired by a leader-stamped cutoff after 1 hour idle, so every replica expires the same sessions (added after v1.5.0) |

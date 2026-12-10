@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 )
 
 // State is the role a node currently plays.
@@ -95,10 +96,21 @@ type AppendEntriesReply struct {
 // InstallSnapshotArgs is sent by the leader to a follower that needs
 // entries the leader has already compacted away. The snapshot replaces
 // the follower's state machine and every log entry through its Index.
+//
+// A snapshot larger than Config.SnapshotChunkSize goes in pieces, in
+// order, each in its own RPC: Offset is where Snapshot.Data starts in the
+// whole snapshot's data, Size is the whole data's length, and More is set
+// on every piece but the last. The zero values (Offset 0, Size 0, More
+// false) mean Snapshot.Data is the whole snapshot.
 type InstallSnapshotArgs struct {
 	Term     uint64
 	LeaderID string
+	// Snapshot's Index, Term and Membership describe the whole snapshot;
+	// Data is one piece of it.
 	Snapshot Snapshot
+	Offset   uint64
+	Size     uint64
+	More     bool
 }
 
 // InstallSnapshotReply is the answer to InstallSnapshotArgs.
@@ -175,6 +187,46 @@ type SnapshotStore interface {
 	LoadSnapshot() (Snapshot, error)
 	SaveSnapshot(Snapshot) error
 }
+
+// SnapshotStreamer is a SnapshotStore that also reads and writes a
+// snapshot's data in pieces, so a snapshot sent to or received from
+// another node never has to be in memory all at once. A store without it
+// still works: the node then holds each snapshot it sends or receives in
+// memory.
+type SnapshotStreamer interface {
+	// OpenSnapshot returns the stored snapshot's Index, Term and
+	// Membership, with no Data, and a reader for its data. With no
+	// snapshot stored, it returns a zero Snapshot and a nil reader.
+	OpenSnapshot() (Snapshot, SnapshotReader, error)
+	// CreateSnapshot starts writing a snapshot described by meta (its
+	// Data is ignored) whose data is size bytes. The stored snapshot is
+	// replaced only by Commit, durably and atomically. One at a time.
+	CreateSnapshot(meta Snapshot, size uint64) (SnapshotWriter, error)
+}
+
+// SnapshotReader reads a stored snapshot's data.
+type SnapshotReader interface {
+	io.ReaderAt
+	io.Closer
+	Size() uint64
+}
+
+// SnapshotWriter writes a snapshot's data in order. Commit fails unless
+// exactly the promised size was written. Abort discards it.
+type SnapshotWriter interface {
+	io.Writer
+	Commit() error
+	Abort()
+}
+
+// ErrSnapshotChunksUnsupported is returned by a Transport for a snapshot
+// piece sent to a node that only takes snapshots whole (v1.7 and older).
+// The leader then sends that node whole snapshots.
+var ErrSnapshotChunksUnsupported = errors.New("raft: peer takes snapshots only whole")
+
+// ErrSnapshotOutOfOrder is returned for a snapshot piece that doesn't
+// continue the snapshot being received. The leader starts it again.
+var ErrSnapshotOutOfOrder = errors.New("raft: snapshot piece out of order")
 
 // ErrStopped is returned by RPC handlers after the node has been stopped.
 var ErrStopped = errors.New("raft: node stopped")

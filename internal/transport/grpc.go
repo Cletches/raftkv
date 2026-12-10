@@ -30,8 +30,8 @@ type Handler interface {
 }
 
 // MaxMessageSize caps one gRPC message in either direction. gRPC's default
-// of 4 MiB is too small for a snapshot, which carries the whole state
-// machine in one InstallSnapshot call.
+// of 4 MiB is too small for a large value, or for a whole snapshot sent to
+// a node older than v1.8, which takes snapshots only in one message.
 const MaxMessageSize = 256 << 20
 
 // ServerOptions returns the options a gRPC server needs to accept the
@@ -76,8 +76,17 @@ func (s *Server) AppendEntries(_ context.Context, req *raftv1.AppendEntriesReque
 	return &raftv1.AppendEntriesResponse{Term: reply.Term, Success: reply.Success}, nil
 }
 
-// InstallSnapshot implements raftv1.RaftServer.
+// InstallSnapshot implements raftv1.RaftServer: a whole snapshot.
 func (s *Server) InstallSnapshot(_ context.Context, req *raftv1.InstallSnapshotRequest) (*raftv1.InstallSnapshotResponse, error) {
+	return s.installSnapshot(req, 0, 0, false)
+}
+
+// InstallSnapshotChunk implements raftv1.RaftServer: one piece.
+func (s *Server) InstallSnapshotChunk(_ context.Context, req *raftv1.InstallSnapshotRequest) (*raftv1.InstallSnapshotResponse, error) {
+	return s.installSnapshot(req, req.GetOffset(), req.GetSize(), req.GetMore())
+}
+
+func (s *Server) installSnapshot(req *raftv1.InstallSnapshotRequest, offset, size uint64, more bool) (*raftv1.InstallSnapshotResponse, error) {
 	snap := raft.Snapshot{
 		Index: req.GetLastIncludedIndex(),
 		Term:  req.GetLastIncludedTerm(),
@@ -94,6 +103,9 @@ func (s *Server) InstallSnapshot(_ context.Context, req *raftv1.InstallSnapshotR
 		Term:     req.GetTerm(),
 		LeaderID: req.GetLeaderId(),
 		Snapshot: snap,
+		Offset:   offset,
+		Size:     size,
+		More:     more,
 	})
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
@@ -304,7 +316,16 @@ func (c *Client) InstallSnapshot(ctx context.Context, peer string, args *raft.In
 	if len(args.Snapshot.Membership) > 0 {
 		req.Membership = raft.EncodeMembership(args.Snapshot.Membership)
 	}
-	resp, err := stub.InstallSnapshot(ctx, req)
+	var resp *raftv1.InstallSnapshotResponse
+	if args.Offset == 0 && !args.More {
+		resp, err = stub.InstallSnapshot(ctx, req) // whole: every version takes it
+	} else {
+		req.Offset, req.Size, req.More = args.Offset, args.Size, args.More
+		resp, err = stub.InstallSnapshotChunk(ctx, req)
+		if status.Code(err) == codes.Unimplemented {
+			return nil, fmt.Errorf("%w: %v", raft.ErrSnapshotChunksUnsupported, err)
+		}
+	}
 	c.record(peer, err)
 	if err != nil {
 		return nil, err
