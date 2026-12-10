@@ -13,8 +13,10 @@ import (
 // bytes it would produce for that state.
 func FuzzRestoreStateMachine(f *testing.F) {
 	sm := NewStateMachine()
-	sm.Apply(put("c1", 1, "a", "1"))
-	sm.Apply(put("c2", 4, "b", ""))
+	sm.Apply(0, put("c1", 1, "a", "1"))
+	sm.Apply(0, put("c2", 4, "b", ""))
+	sm.Apply(7, register(100))
+	sm.Apply(8, sput(7, 1, 150, "c", "3"))
 	seed, err := sm.Snapshot()
 	if err != nil {
 		f.Fatal(err)
@@ -44,7 +46,9 @@ func FuzzRestoreStateMachine(f *testing.F) {
 // Every node applies the same committed bytes, whatever they are. Apply
 // must never panic on them, or one bad entry would crash every node.
 func FuzzApplyEntry(f *testing.F) {
-	for _, cmd := range []*kvv1.Command{put("c", 1, "k", "v"), del("c", 2, "k"), get("c", 3, "k")} {
+	expiring := sput(1, 1, 500, "k", "v")
+	expiring.ExpireBeforeMs = 400
+	for _, cmd := range []*kvv1.Command{put("c", 1, "k", "v"), del("c", 2, "k"), get("c", 3, "k"), register(100), sput(1, 1, 200, "k", "v"), expiring} {
 		b, err := encodeCommand(cmd)
 		if err != nil {
 			f.Fatal(err)
@@ -56,5 +60,17 @@ func FuzzApplyEntry(f *testing.F) {
 		s := NewServer()
 		s.Apply(raft.LogEntry{Index: 1, Term: 1, Command: data})
 		s.Apply(raft.LogEntry{Index: 2, Term: 1, Command: data}) // a duplicate too
+		// Whatever was applied, a snapshot must capture all of it.
+		b, err := s.TakeSnapshot()
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		again, err := RestoreStateMachine(b)
+		if err != nil {
+			t.Fatalf("restore of our own snapshot: %v", err)
+		}
+		if again.Sessions() != s.Sessions() || again.Len() != s.Len() {
+			t.Fatalf("restore changed sizes: sessions %d -> %d, keys %d -> %d", s.Sessions(), again.Sessions(), s.Len(), again.Len())
+		}
 	})
 }

@@ -21,12 +21,12 @@ func get(client string, seq uint64, k string) *kvv1.Command {
 
 func TestStateMachineBasics(t *testing.T) {
 	sm := NewStateMachine()
-	sm.Apply(put("c", 1, "a", "1"))
-	if r := sm.Apply(get("c", 2, "a")); !r.Found || string(r.Value) != "1" {
+	sm.Apply(0, put("c", 1, "a", "1"))
+	if r := sm.Apply(0, get("c", 2, "a")); !r.Found || string(r.Value) != "1" {
 		t.Fatalf("Get(a) = %+v", r)
 	}
-	sm.Apply(del("c", 3, "a"))
-	if r := sm.Apply(get("c", 4, "a")); r.Found {
+	sm.Apply(0, del("c", 3, "a"))
+	if r := sm.Apply(0, get("c", 4, "a")); r.Found {
 		t.Fatalf("deleted key found: %+v", r)
 	}
 }
@@ -36,11 +36,11 @@ func TestStateMachineBasics(t *testing.T) {
 // bring the key back.
 func TestStateMachineDedupesRetries(t *testing.T) {
 	sm := NewStateMachine()
-	sm.Apply(put("c1", 1, "a", "1"))
-	sm.Apply(put("c1", 1, "a", "1")) // retry right away: harmless either way
-	sm.Apply(del("c2", 1, "a"))
-	sm.Apply(put("c1", 1, "a", "1")) // late duplicate of c1's first write
-	if r := sm.Apply(get("c2", 2, "a")); r.Found {
+	sm.Apply(0, put("c1", 1, "a", "1"))
+	sm.Apply(0, put("c1", 1, "a", "1")) // retry right away: harmless either way
+	sm.Apply(0, del("c2", 1, "a"))
+	sm.Apply(0, put("c1", 1, "a", "1")) // late duplicate of c1's first write
+	if r := sm.Apply(0, get("c2", 2, "a")); r.Found {
 		t.Fatal("a duplicate write was applied twice and resurrected a deleted key")
 	}
 }
@@ -49,10 +49,10 @@ func TestStateMachineDedupesRetries(t *testing.T) {
 // so the client's view stays consistent with when the read committed.
 func TestStateMachineDedupedGetReturnsFirstResult(t *testing.T) {
 	sm := NewStateMachine()
-	sm.Apply(put("w", 1, "a", "old"))
-	first := sm.Apply(get("r", 1, "a"))
-	sm.Apply(put("w", 2, "a", "new"))
-	again := sm.Apply(get("r", 1, "a"))
+	sm.Apply(0, put("w", 1, "a", "old"))
+	first := sm.Apply(0, get("r", 1, "a"))
+	sm.Apply(0, put("w", 2, "a", "new"))
+	again := sm.Apply(0, get("r", 1, "a"))
 	if string(first.Value) != "old" || string(again.Value) != "old" {
 		t.Fatalf("first = %q, retry = %q; both should be \"old\"", first.Value, again.Value)
 	}
@@ -91,11 +91,11 @@ func TestServerApplyMatchesTerm(t *testing.T) {
 // retry of a write that is already in the snapshot is still recognised.
 func TestStateMachineSnapshotRoundTrip(t *testing.T) {
 	sm := NewStateMachine()
-	sm.Apply(put("c1", 1, "a", "1"))
-	sm.Apply(put("c1", 2, "b", ""))
-	sm.Apply(del("c1", 3, "a"))
-	sm.Apply(put("c2", 7, "c", "3"))
-	sm.Apply(get("c2", 8, "c")) // a v1.0.0 logged read, with a result
+	sm.Apply(0, put("c1", 1, "a", "1"))
+	sm.Apply(0, put("c1", 2, "b", ""))
+	sm.Apply(0, del("c1", 3, "a"))
+	sm.Apply(0, put("c2", 7, "c", "3"))
+	sm.Apply(0, get("c2", 8, "c")) // a v1.0.0 logged read, with a result
 
 	b, err := sm.Snapshot()
 	if err != nil {
@@ -119,12 +119,12 @@ func TestStateMachineSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("Get(c) = %+v", r)
 	}
 	// c1's put a=1 (seq 1) is old: replaying it must not bring a back.
-	got.Apply(put("c1", 1, "a", "1"))
+	got.Apply(0, put("c1", 1, "a", "1"))
 	if r := got.Get("a"); r.Found {
 		t.Fatal("a retried write from before the snapshot was applied again")
 	}
 	// c2's last result is replayed, not recomputed.
-	if r := got.Apply(get("c2", 8, "c")); !r.Found || string(r.Value) != "3" {
+	if r := got.Apply(0, get("c2", 8, "c")); !r.Found || string(r.Value) != "3" {
 		t.Fatalf("duplicate of c2's last op = %+v, want its stored result", r)
 	}
 	if _, err := RestoreStateMachine([]byte{0xff, 0xff}); err == nil {

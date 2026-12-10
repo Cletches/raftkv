@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -39,6 +40,11 @@ type Config struct {
 	// WrapTransport, if set, wraps the peer transport. Tests use it to
 	// inject network partitions.
 	WrapTransport func(id string, t raft.Transport) raft.Transport
+	// SessionTTL is how long a client session may sit idle before it
+	// expires (DESIGN.md, Client sessions). Zero means
+	// kv.DefaultSessionTTL; negative turns expiry off. Only the leader's
+	// setting matters.
+	SessionTTL time.Duration
 	// SnapshotThreshold is how many entries are applied between snapshots.
 	// Zero means raft.DefaultSnapshotThreshold.
 	SnapshotThreshold uint64
@@ -87,6 +93,9 @@ func Start(cfg Config) (*Node, error) {
 		peerAddrs = cfg.Addrs
 	}
 	kvs := kv.NewServer()
+	if cfg.SessionTTL != 0 {
+		kvs.SessionTTL = cfg.SessionTTL
+	}
 	client := transport.NewClient(peerAddrs)
 	var peerTransport raft.Transport = client
 	if cfg.WrapTransport != nil {

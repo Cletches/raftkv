@@ -12,7 +12,8 @@ A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are
 
 - **No lost writes.** A write is acknowledged only after a majority of nodes have it on disk (fsynced), so it survives any 2 nodes crashing.
 - **No stale reads, without logging them.** Before answering a read, the leader confirms with a majority that it still leads (ReadIndex). A deposed or cut-off leader can't, so it never answers from old data. Reads write nothing to disk.
-- **Exactly-once retries.** The client tags each operation with a client ID and sequence number. A request retried after a timeout is applied once, not twice.
+- **Exactly-once retries.** The client opens a session through the log and tags each write with a sequence number. A request retried after a timeout is applied once, not twice.
+- **Bounded session table.** Sessions idle for an hour (`-session-ttl`) expire, on every node at the same log position, so the dedupe table doesn't grow with every client that ever connected. A client whose session expired opens a new one on its own; if a timed-out attempt may already have been applied, it reports `ErrSessionExpired` instead of guessing.
 - **Crash recovery.** Term, vote and log are written to disk before a node answers any RPC that depends on them. A restarted node rebuilds its state from its latest snapshot plus the log after it. Log and snapshot files carry a CRC32, and a torn write at the end of the log is detected and dropped.
 - **Bounded log.** Every 8192 applied entries, each node snapshots its state and deletes the log entries the snapshot covers. A node that falls too far behind is sent the leader's snapshot instead of the entries.
 - **Automatic failover.** When the leader dies, the others elect a new one, usually within a few hundred milliseconds. The client finds the new leader on its own.
@@ -78,7 +79,7 @@ Or install the binaries with `go install github.com/Cletches/raftkv/cmd/...@late
 **`raftkv`** runs one node:
 
 ```sh
-raftkv -id n1 -config cluster.json [-data ./data/n1] [-snapshot-threshold 8192] [-v]
+raftkv -id n1 -config cluster.json [-data ./data/n1] [-snapshot-threshold 8192] [-session-ttl 1h] [-v]
 raftkv -id n6 -join -addr HOST:PORT [-data ./data/n6] ...    # a node added later
 ```
 
@@ -90,6 +91,7 @@ raftkv -id n6 -join -addr HOST:PORT [-data ./data/n6] ...    # a node added late
 | `-addr` | Address to listen on. Required with `-join`. |
 | `-data` | Directory for this node's state, log and snapshot. Default `data/<id>`. |
 | `-snapshot-threshold` | Entries to apply between snapshots. Default 8192. |
+| `-session-ttl` | Expire client sessions idle this long. Only the leader's setting counts. Default 1h; 0 means never. |
 | `-v` | Log elections, leadership changes and snapshots. |
 
 **`kvctl`** is the command-line client. It finds the leader and retries on its own:
@@ -163,6 +165,7 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 - **Scenarios:** a leader crash during writes, followers catching up after a disconnect, minority and majority partitions, a three-way split with no majority, a follower that loses only its link to the leader, a rejoining node that must not raise its term, a cut-off leader stepping down on its own, a cut-off old leader whose uncommitted entries must be discarded, single-node and whole-cluster restarts from disk, no acknowledgement without a majority, entries on a link too slow to deliver them within the RPC timeout, and the Figure 8 commit case.
 - **Membership changes.** Adding a server that catches up from the log or from a snapshot; a waiting server that never campaigns; removing followers, and the leader itself, with PreVote off so nothing else keeps it quiet; a non-voter that doesn't count toward the majority, and a new voter that does; a second change refused while one is pending; a new leader that must commit in its own term before changing anything; a follower that rolls back an overwritten configuration; and configurations that survive restarts, from the log and then from a snapshot. Breaking each of these rules on purpose fails a test. Over gRPC, a joined node is added, the leader is removed, and a client that knows only one follower follows redirects to the new leader.
 - **Leadership transfer.** With a 1–2 s election timeout, a handover must finish in under 500 ms, which only an election that skips PreVote can do; the same holds when a leader removes itself. Also: a lagging target caught up first; the most up-to-date follower chosen when none is named; writes and membership changes refused during a transfer, and the transfer abandoned if the target never answers; non-voters and non-members refused. Breaking each rule on purpose fails a test.
+- **Client sessions.** Duplicates within a session apply once, and refresh the session's last-used time; a write naming an unknown session is refused, not applied; sessions expire only by the cutoff in the log, and survive a snapshot with their last-used times. Against a scripted server, the client renews an expired session and resends, reports `ErrSessionExpired` when an earlier attempt timed out, and falls back to a client ID when the server predates sessions. Over gRPC, an idle client's session disappears from every node after the TTL and its next write succeeds in a new one; expiry turned off keeps sessions; a raw client-ID write still dedupes. Breaking each rule on purpose fails a test.
 - **Snapshots.** Restarts from a snapshot plus the log after it; loading after a crash between the steps of taking or installing one; a follower brought back by InstallSnapshot; and a cut-off leader and follower whose uncommitted entries must give way to the majority's snapshot. In the simulated cluster a snapshot carries every entry a node applied, so a snapshot that disagrees with the committed log trips the State Machine Safety check. Over gRPC, a follower catches up through a snapshot holding a 6 MiB value, above gRPC's default 4 MiB message limit.
 - **Randomized chaos, many seeds.** `TestElectionSafetyUnderChaos` combines message loss, unplugged nodes and random partitions. It runs 8 seeds by default; run more with `RAFT_CHAOS_SEEDS=200 go test -race -run TestElectionSafetyUnderChaos ./internal/raft/`. Even seeds snapshot every 3 entries. `TestReplicationUnderChaos` does the same while writes are in flight and nodes restart, once with the full log and once with snapshots every 20 entries.
 - **Linearizability.** `internal/server` runs 5 real nodes over gRPC with concurrent clients while the leader is repeatedly cut off or killed. The recorded history is checked with [Porcupine](https://github.com/anishathalye/porcupine): every result must fit some single order of all the operations. Read-only clients keep querying a cut-off leader, so answering reads without confirming leadership fails the check (verified by breaking it on purpose). It runs twice: with the full log, and with snapshots every 25 entries.
@@ -185,6 +188,7 @@ v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
 
 - **Snapshots are sent whole.** A snapshot travels in one gRPC message, so the encoded state must stay under 256 MiB. It is also built in memory.
 - **Membership changes go one server at a time.** Every node must run v1.4 or later before the first change, and v1.5 or later to transfer leadership.
+- **Upgrade servers before clients for sessions.** Every node must run v1.6 or later before a v1.6 client writes; older clients keep working against v1.6 servers.
 - **Only the leader serves reads.** Followers redirect. Each read costs the leader one heartbeat round; there are no lease-based reads, which would trade that round for clock assumptions.
 - **No TLS or authentication**, and no sharding.
 
@@ -195,7 +199,7 @@ v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
 | `internal/raft` | Election, replication, commit rule, apply loop |
 | `internal/storage` | On-disk term/vote file, CRC-checked log, and snapshot file |
 | `internal/transport` | Raft RPCs over gRPC |
-| `internal/kv` | State machine with per-client dedupe, KV gRPC server, client |
+| `internal/kv` | State machine with session dedupe and expiry, KV gRPC server, client |
 | `internal/server` | Wires one node together |
 | `internal/config` | Cluster file shared by both binaries |
 | `cmd/raftkv`, `cmd/kvctl` | Node binary and command-line client |

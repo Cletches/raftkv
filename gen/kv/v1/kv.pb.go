@@ -28,6 +28,8 @@ const (
 	Command_OP_PUT         Command_Op = 1
 	Command_OP_GET         Command_Op = 2
 	Command_OP_DELETE      Command_Op = 3
+	// Opens a session whose ID is this entry's log index.
+	Command_OP_REGISTER Command_Op = 4
 )
 
 // Enum value maps for Command_Op.
@@ -37,12 +39,14 @@ var (
 		1: "OP_PUT",
 		2: "OP_GET",
 		3: "OP_DELETE",
+		4: "OP_REGISTER",
 	}
 	Command_Op_value = map[string]int32{
 		"OP_UNSPECIFIED": 0,
 		"OP_PUT":         1,
 		"OP_GET":         2,
 		"OP_DELETE":      3,
+		"OP_REGISTER":    4,
 	}
 )
 
@@ -70,7 +74,95 @@ func (x Command_Op) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Command_Op.Descriptor instead.
 func (Command_Op) EnumDescriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{17, 0}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{19, 0}
+}
+
+type RegisterClientRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RegisterClientRequest) Reset() {
+	*x = RegisterClientRequest{}
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RegisterClientRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RegisterClientRequest) ProtoMessage() {}
+
+func (x *RegisterClientRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RegisterClientRequest.ProtoReflect.Descriptor instead.
+func (*RegisterClientRequest) Descriptor() ([]byte, []int) {
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{0}
+}
+
+type RegisterClientResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Header        *ResponseHeader        `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
+	SessionId     uint64                 `protobuf:"varint,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RegisterClientResponse) Reset() {
+	*x = RegisterClientResponse{}
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RegisterClientResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RegisterClientResponse) ProtoMessage() {}
+
+func (x *RegisterClientResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RegisterClientResponse.ProtoReflect.Descriptor instead.
+func (*RegisterClientResponse) Descriptor() ([]byte, []int) {
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *RegisterClientResponse) GetHeader() *ResponseHeader {
+	if x != nil {
+		return x.Header
+	}
+	return nil
+}
+
+func (x *RegisterClientResponse) GetSessionId() uint64 {
+	if x != nil {
+		return x.SessionId
+	}
+	return 0
 }
 
 type AddServerRequest struct {
@@ -83,7 +175,7 @@ type AddServerRequest struct {
 
 func (x *AddServerRequest) Reset() {
 	*x = AddServerRequest{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[0]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -95,7 +187,7 @@ func (x *AddServerRequest) String() string {
 func (*AddServerRequest) ProtoMessage() {}
 
 func (x *AddServerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[0]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -108,7 +200,7 @@ func (x *AddServerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddServerRequest.ProtoReflect.Descriptor instead.
 func (*AddServerRequest) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{0}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *AddServerRequest) GetId() string {
@@ -134,7 +226,7 @@ type AddServerResponse struct {
 
 func (x *AddServerResponse) Reset() {
 	*x = AddServerResponse{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[1]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -146,7 +238,7 @@ func (x *AddServerResponse) String() string {
 func (*AddServerResponse) ProtoMessage() {}
 
 func (x *AddServerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[1]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -159,7 +251,7 @@ func (x *AddServerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddServerResponse.ProtoReflect.Descriptor instead.
 func (*AddServerResponse) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{1}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *AddServerResponse) GetHeader() *ResponseHeader {
@@ -178,7 +270,7 @@ type RemoveServerRequest struct {
 
 func (x *RemoveServerRequest) Reset() {
 	*x = RemoveServerRequest{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[2]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -190,7 +282,7 @@ func (x *RemoveServerRequest) String() string {
 func (*RemoveServerRequest) ProtoMessage() {}
 
 func (x *RemoveServerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[2]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -203,7 +295,7 @@ func (x *RemoveServerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveServerRequest.ProtoReflect.Descriptor instead.
 func (*RemoveServerRequest) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{2}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *RemoveServerRequest) GetId() string {
@@ -222,7 +314,7 @@ type RemoveServerResponse struct {
 
 func (x *RemoveServerResponse) Reset() {
 	*x = RemoveServerResponse{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[3]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -234,7 +326,7 @@ func (x *RemoveServerResponse) String() string {
 func (*RemoveServerResponse) ProtoMessage() {}
 
 func (x *RemoveServerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[3]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -247,7 +339,7 @@ func (x *RemoveServerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveServerResponse.ProtoReflect.Descriptor instead.
 func (*RemoveServerResponse) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{3}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *RemoveServerResponse) GetHeader() *ResponseHeader {
@@ -265,7 +357,7 @@ type ListMembersRequest struct {
 
 func (x *ListMembersRequest) Reset() {
 	*x = ListMembersRequest{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[4]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -277,7 +369,7 @@ func (x *ListMembersRequest) String() string {
 func (*ListMembersRequest) ProtoMessage() {}
 
 func (x *ListMembersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[4]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -290,7 +382,7 @@ func (x *ListMembersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListMembersRequest.ProtoReflect.Descriptor instead.
 func (*ListMembersRequest) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{4}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{6}
 }
 
 type ListMembersResponse struct {
@@ -303,7 +395,7 @@ type ListMembersResponse struct {
 
 func (x *ListMembersResponse) Reset() {
 	*x = ListMembersResponse{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[5]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -315,7 +407,7 @@ func (x *ListMembersResponse) String() string {
 func (*ListMembersResponse) ProtoMessage() {}
 
 func (x *ListMembersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[5]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -328,7 +420,7 @@ func (x *ListMembersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListMembersResponse.ProtoReflect.Descriptor instead.
 func (*ListMembersResponse) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{5}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ListMembersResponse) GetHeader() *ResponseHeader {
@@ -354,7 +446,7 @@ type TransferLeadershipRequest struct {
 
 func (x *TransferLeadershipRequest) Reset() {
 	*x = TransferLeadershipRequest{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[6]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -366,7 +458,7 @@ func (x *TransferLeadershipRequest) String() string {
 func (*TransferLeadershipRequest) ProtoMessage() {}
 
 func (x *TransferLeadershipRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[6]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -379,7 +471,7 @@ func (x *TransferLeadershipRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferLeadershipRequest.ProtoReflect.Descriptor instead.
 func (*TransferLeadershipRequest) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{6}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *TransferLeadershipRequest) GetId() string {
@@ -398,7 +490,7 @@ type TransferLeadershipResponse struct {
 
 func (x *TransferLeadershipResponse) Reset() {
 	*x = TransferLeadershipResponse{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[7]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -410,7 +502,7 @@ func (x *TransferLeadershipResponse) String() string {
 func (*TransferLeadershipResponse) ProtoMessage() {}
 
 func (x *TransferLeadershipResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[7]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -423,7 +515,7 @@ func (x *TransferLeadershipResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferLeadershipResponse.ProtoReflect.Descriptor instead.
 func (*TransferLeadershipResponse) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{7}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *TransferLeadershipResponse) GetHeader() *ResponseHeader {
@@ -444,7 +536,7 @@ type Member struct {
 
 func (x *Member) Reset() {
 	*x = Member{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[8]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -456,7 +548,7 @@ func (x *Member) String() string {
 func (*Member) ProtoMessage() {}
 
 func (x *Member) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[8]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -469,7 +561,7 @@ func (x *Member) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Member.ProtoReflect.Descriptor instead.
 func (*Member) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{8}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *Member) GetId() string {
@@ -493,20 +585,23 @@ func (x *Member) GetVoter() bool {
 	return false
 }
 
-// Every request carries the client's ID and a sequence number that goes up
-// by one per operation. A retried request reuses its sequence number, so the
+// Every write carries a session and a sequence number that goes up by one
+// per operation. A retried request reuses its sequence number, so the
 // state machine can return the first result instead of applying it twice.
+// The session is session_id, from RegisterClient, or, from clients older
+// than v1.6, client_id, a random ID the client picked.
 type RequestHeader struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ClientId      string                 `protobuf:"bytes,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
 	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
+	SessionId     uint64                 `protobuf:"varint,3,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RequestHeader) Reset() {
 	*x = RequestHeader{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[9]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -518,7 +613,7 @@ func (x *RequestHeader) String() string {
 func (*RequestHeader) ProtoMessage() {}
 
 func (x *RequestHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[9]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -531,7 +626,7 @@ func (x *RequestHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestHeader.ProtoReflect.Descriptor instead.
 func (*RequestHeader) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{9}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RequestHeader) GetClientId() string {
@@ -548,6 +643,13 @@ func (x *RequestHeader) GetSeq() uint64 {
 	return 0
 }
 
+func (x *RequestHeader) GetSessionId() uint64 {
+	if x != nil {
+		return x.SessionId
+	}
+	return 0
+}
+
 type ResponseHeader struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	NotLeader bool                   `protobuf:"varint,1,opt,name=not_leader,json=notLeader,proto3" json:"not_leader,omitempty"`
@@ -555,13 +657,16 @@ type ResponseHeader struct {
 	// The leader's address, when known, so a client can reach a leader that
 	// isn't in its list of nodes (one added since the client started).
 	LeaderAddress string `protobuf:"bytes,3,opt,name=leader_address,json=leaderAddress,proto3" json:"leader_address,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// The write's session_id is unknown: it expired, or never existed. The
+	// write was not applied.
+	SessionExpired bool `protobuf:"varint,4,opt,name=session_expired,json=sessionExpired,proto3" json:"session_expired,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ResponseHeader) Reset() {
 	*x = ResponseHeader{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[10]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -573,7 +678,7 @@ func (x *ResponseHeader) String() string {
 func (*ResponseHeader) ProtoMessage() {}
 
 func (x *ResponseHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[10]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -586,7 +691,7 @@ func (x *ResponseHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResponseHeader.ProtoReflect.Descriptor instead.
 func (*ResponseHeader) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{10}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ResponseHeader) GetNotLeader() bool {
@@ -610,6 +715,13 @@ func (x *ResponseHeader) GetLeaderAddress() string {
 	return ""
 }
 
+func (x *ResponseHeader) GetSessionExpired() bool {
+	if x != nil {
+		return x.SessionExpired
+	}
+	return false
+}
+
 type PutRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Header        *RequestHeader         `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
@@ -621,7 +733,7 @@ type PutRequest struct {
 
 func (x *PutRequest) Reset() {
 	*x = PutRequest{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[11]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -633,7 +745,7 @@ func (x *PutRequest) String() string {
 func (*PutRequest) ProtoMessage() {}
 
 func (x *PutRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[11]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -646,7 +758,7 @@ func (x *PutRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutRequest.ProtoReflect.Descriptor instead.
 func (*PutRequest) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{11}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *PutRequest) GetHeader() *RequestHeader {
@@ -679,7 +791,7 @@ type PutResponse struct {
 
 func (x *PutResponse) Reset() {
 	*x = PutResponse{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[12]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -691,7 +803,7 @@ func (x *PutResponse) String() string {
 func (*PutResponse) ProtoMessage() {}
 
 func (x *PutResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[12]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -704,7 +816,7 @@ func (x *PutResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutResponse.ProtoReflect.Descriptor instead.
 func (*PutResponse) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{12}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *PutResponse) GetHeader() *ResponseHeader {
@@ -724,7 +836,7 @@ type GetRequest struct {
 
 func (x *GetRequest) Reset() {
 	*x = GetRequest{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[13]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -736,7 +848,7 @@ func (x *GetRequest) String() string {
 func (*GetRequest) ProtoMessage() {}
 
 func (x *GetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[13]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -749,7 +861,7 @@ func (x *GetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRequest.ProtoReflect.Descriptor instead.
 func (*GetRequest) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{13}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *GetRequest) GetHeader() *RequestHeader {
@@ -777,7 +889,7 @@ type GetResponse struct {
 
 func (x *GetResponse) Reset() {
 	*x = GetResponse{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[14]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -789,7 +901,7 @@ func (x *GetResponse) String() string {
 func (*GetResponse) ProtoMessage() {}
 
 func (x *GetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[14]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -802,7 +914,7 @@ func (x *GetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetResponse.ProtoReflect.Descriptor instead.
 func (*GetResponse) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{14}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetResponse) GetHeader() *ResponseHeader {
@@ -836,7 +948,7 @@ type DeleteRequest struct {
 
 func (x *DeleteRequest) Reset() {
 	*x = DeleteRequest{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[15]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -848,7 +960,7 @@ func (x *DeleteRequest) String() string {
 func (*DeleteRequest) ProtoMessage() {}
 
 func (x *DeleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[15]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -861,7 +973,7 @@ func (x *DeleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRequest) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{15}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *DeleteRequest) GetHeader() *RequestHeader {
@@ -887,7 +999,7 @@ type DeleteResponse struct {
 
 func (x *DeleteResponse) Reset() {
 	*x = DeleteResponse{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[16]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -899,7 +1011,7 @@ func (x *DeleteResponse) String() string {
 func (*DeleteResponse) ProtoMessage() {}
 
 func (x *DeleteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[16]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -912,7 +1024,7 @@ func (x *DeleteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteResponse.ProtoReflect.Descriptor instead.
 func (*DeleteResponse) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{16}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *DeleteResponse) GetHeader() *ResponseHeader {
@@ -924,19 +1036,27 @@ func (x *DeleteResponse) GetHeader() *ResponseHeader {
 
 // Command is what goes into a Raft log entry.
 type Command struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Op            Command_Op             `protobuf:"varint,1,opt,name=op,proto3,enum=kv.v1.Command_Op" json:"op,omitempty"`
-	Key           string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
-	Value         []byte                 `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
-	ClientId      string                 `protobuf:"bytes,4,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
-	Seq           uint64                 `protobuf:"varint,5,opt,name=seq,proto3" json:"seq,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Op        Command_Op             `protobuf:"varint,1,opt,name=op,proto3,enum=kv.v1.Command_Op" json:"op,omitempty"`
+	Key       string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	Value     []byte                 `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	ClientId  string                 `protobuf:"bytes,4,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	Seq       uint64                 `protobuf:"varint,5,opt,name=seq,proto3" json:"seq,omitempty"`
+	SessionId uint64                 `protobuf:"varint,6,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// The leader's clock when it proposed the command, in Unix
+	// milliseconds. It marks when the session was last used.
+	TimeMs int64 `protobuf:"varint,7,opt,name=time_ms,json=timeMs,proto3" json:"time_ms,omitempty"`
+	// If set, sessions last used before this time are dropped before the
+	// command is applied. The leader sets it now and then; every node drops
+	// the same sessions at the same entry, whatever its own clock says.
+	ExpireBeforeMs int64 `protobuf:"varint,8,opt,name=expire_before_ms,json=expireBeforeMs,proto3" json:"expire_before_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Command) Reset() {
 	*x = Command{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[17]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -948,7 +1068,7 @@ func (x *Command) String() string {
 func (*Command) ProtoMessage() {}
 
 func (x *Command) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[17]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -961,7 +1081,7 @@ func (x *Command) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Command.ProtoReflect.Descriptor instead.
 func (*Command) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{17}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *Command) GetOp() Command_Op {
@@ -999,20 +1119,44 @@ func (x *Command) GetSeq() uint64 {
 	return 0
 }
 
+func (x *Command) GetSessionId() uint64 {
+	if x != nil {
+		return x.SessionId
+	}
+	return 0
+}
+
+func (x *Command) GetTimeMs() int64 {
+	if x != nil {
+		return x.TimeMs
+	}
+	return 0
+}
+
+func (x *Command) GetExpireBeforeMs() int64 {
+	if x != nil {
+		return x.ExpireBeforeMs
+	}
+	return 0
+}
+
 // StateSnapshot is the state machine image in a Raft snapshot: every key,
 // plus each client's last sequence number and result, so a retry that
 // arrives after a snapshot is still recognised as a duplicate.
 type StateSnapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Data          map[string][]byte      `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Sessions      map[string]*Session    `protobuf:"bytes,2,rep,name=sessions,proto3" json:"sessions,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Data  map[string][]byte      `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Sessions keyed by client_id, from clients older than v1.6.
+	Sessions map[string]*Session `protobuf:"bytes,2,rep,name=sessions,proto3" json:"sessions,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Sessions opened with RegisterClient, keyed by session_id.
+	Registered    map[uint64]*Session `protobuf:"bytes,3,rep,name=registered,proto3" json:"registered,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StateSnapshot) Reset() {
 	*x = StateSnapshot{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[18]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1024,7 +1168,7 @@ func (x *StateSnapshot) String() string {
 func (*StateSnapshot) ProtoMessage() {}
 
 func (x *StateSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[18]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1037,7 +1181,7 @@ func (x *StateSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateSnapshot.ProtoReflect.Descriptor instead.
 func (*StateSnapshot) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{18}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *StateSnapshot) GetData() map[string][]byte {
@@ -1054,18 +1198,26 @@ func (x *StateSnapshot) GetSessions() map[string]*Session {
 	return nil
 }
 
+func (x *StateSnapshot) GetRegistered() map[uint64]*Session {
+	if x != nil {
+		return x.Registered
+	}
+	return nil
+}
+
 type Session struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
 	Found         bool                   `protobuf:"varint,2,opt,name=found,proto3" json:"found,omitempty"`
 	Value         []byte                 `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	LastUsedMs    int64                  `protobuf:"varint,4,opt,name=last_used_ms,json=lastUsedMs,proto3" json:"last_used_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Session) Reset() {
 	*x = Session{}
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[19]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1077,7 +1229,7 @@ func (x *Session) String() string {
 func (*Session) ProtoMessage() {}
 
 func (x *Session) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_kv_v1_kv_proto_msgTypes[19]
+	mi := &file_proto_kv_v1_kv_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1090,7 +1242,7 @@ func (x *Session) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Session.ProtoReflect.Descriptor instead.
 func (*Session) Descriptor() ([]byte, []int) {
-	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{19}
+	return file_proto_kv_v1_kv_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *Session) GetSeq() uint64 {
@@ -1114,11 +1266,23 @@ func (x *Session) GetValue() []byte {
 	return nil
 }
 
+func (x *Session) GetLastUsedMs() int64 {
+	if x != nil {
+		return x.LastUsedMs
+	}
+	return 0
+}
+
 var File_proto_kv_v1_kv_proto protoreflect.FileDescriptor
 
 const file_proto_kv_v1_kv_proto_rawDesc = "" +
 	"\n" +
-	"\x14proto/kv/v1/kv.proto\x12\x05kv.v1\"<\n" +
+	"\x14proto/kv/v1/kv.proto\x12\x05kv.v1\"\x17\n" +
+	"\x15RegisterClientRequest\"f\n" +
+	"\x16RegisterClientResponse\x12-\n" +
+	"\x06header\x18\x01 \x01(\v2\x15.kv.v1.ResponseHeaderR\x06header\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x02 \x01(\x04R\tsessionId\"<\n" +
 	"\x10AddServerRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\"B\n" +
@@ -1139,15 +1303,18 @@ const file_proto_kv_v1_kv_proto_rawDesc = "" +
 	"\x06Member\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x14\n" +
-	"\x05voter\x18\x03 \x01(\bR\x05voter\">\n" +
+	"\x05voter\x18\x03 \x01(\bR\x05voter\"]\n" +
 	"\rRequestHeader\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12\x10\n" +
-	"\x03seq\x18\x02 \x01(\x04R\x03seq\"s\n" +
+	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x03 \x01(\x04R\tsessionId\"\x9c\x01\n" +
 	"\x0eResponseHeader\x12\x1d\n" +
 	"\n" +
 	"not_leader\x18\x01 \x01(\bR\tnotLeader\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12%\n" +
-	"\x0eleader_address\x18\x03 \x01(\tR\rleaderAddress\"b\n" +
+	"\x0eleader_address\x18\x03 \x01(\tR\rleaderAddress\x12'\n" +
+	"\x0fsession_expired\x18\x04 \x01(\bR\x0esessionExpired\"b\n" +
 	"\n" +
 	"PutRequest\x12,\n" +
 	"\x06header\x18\x01 \x01(\v2\x14.kv.v1.RequestHeaderR\x06header\x12\x10\n" +
@@ -1167,37 +1334,51 @@ const file_proto_kv_v1_kv_proto_rawDesc = "" +
 	"\x06header\x18\x01 \x01(\v2\x14.kv.v1.RequestHeaderR\x06header\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\"?\n" +
 	"\x0eDeleteResponse\x12-\n" +
-	"\x06header\x18\x01 \x01(\v2\x15.kv.v1.ResponseHeaderR\x06header\"\xc4\x01\n" +
+	"\x06header\x18\x01 \x01(\v2\x15.kv.v1.ResponseHeaderR\x06header\"\xb7\x02\n" +
 	"\aCommand\x12!\n" +
 	"\x02op\x18\x01 \x01(\x0e2\x11.kv.v1.Command.OpR\x02op\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\fR\x05value\x12\x1b\n" +
 	"\tclient_id\x18\x04 \x01(\tR\bclientId\x12\x10\n" +
-	"\x03seq\x18\x05 \x01(\x04R\x03seq\"?\n" +
+	"\x03seq\x18\x05 \x01(\x04R\x03seq\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x06 \x01(\x04R\tsessionId\x12\x17\n" +
+	"\atime_ms\x18\a \x01(\x03R\x06timeMs\x12(\n" +
+	"\x10expire_before_ms\x18\b \x01(\x03R\x0eexpireBeforeMs\"P\n" +
 	"\x02Op\x12\x12\n" +
 	"\x0eOP_UNSPECIFIED\x10\x00\x12\n" +
 	"\n" +
 	"\x06OP_PUT\x10\x01\x12\n" +
 	"\n" +
 	"\x06OP_GET\x10\x02\x12\r\n" +
-	"\tOP_DELETE\x10\x03\"\x89\x02\n" +
+	"\tOP_DELETE\x10\x03\x12\x0f\n" +
+	"\vOP_REGISTER\x10\x04\"\x9e\x03\n" +
 	"\rStateSnapshot\x122\n" +
 	"\x04data\x18\x01 \x03(\v2\x1e.kv.v1.StateSnapshot.DataEntryR\x04data\x12>\n" +
-	"\bsessions\x18\x02 \x03(\v2\".kv.v1.StateSnapshot.SessionsEntryR\bsessions\x1a7\n" +
+	"\bsessions\x18\x02 \x03(\v2\".kv.v1.StateSnapshot.SessionsEntryR\bsessions\x12D\n" +
+	"\n" +
+	"registered\x18\x03 \x03(\v2$.kv.v1.StateSnapshot.RegisteredEntryR\n" +
+	"registered\x1a7\n" +
 	"\tDataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\x1aK\n" +
 	"\rSessionsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12$\n" +
-	"\x05value\x18\x02 \x01(\v2\x0e.kv.v1.SessionR\x05value:\x028\x01\"G\n" +
+	"\x05value\x18\x02 \x01(\v2\x0e.kv.v1.SessionR\x05value:\x028\x01\x1aM\n" +
+	"\x0fRegisteredEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\x04R\x03key\x12$\n" +
+	"\x05value\x18\x02 \x01(\v2\x0e.kv.v1.SessionR\x05value:\x028\x01\"i\n" +
 	"\aSession\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x14\n" +
 	"\x05found\x18\x02 \x01(\bR\x05found\x12\x14\n" +
-	"\x05value\x18\x03 \x01(\fR\x05value2\x97\x01\n" +
+	"\x05value\x18\x03 \x01(\fR\x05value\x12 \n" +
+	"\flast_used_ms\x18\x04 \x01(\x03R\n" +
+	"lastUsedMs2\xe6\x01\n" +
 	"\x02KV\x12,\n" +
 	"\x03Put\x12\x11.kv.v1.PutRequest\x1a\x12.kv.v1.PutResponse\x12,\n" +
 	"\x03Get\x12\x11.kv.v1.GetRequest\x1a\x12.kv.v1.GetResponse\x125\n" +
-	"\x06Delete\x12\x14.kv.v1.DeleteRequest\x1a\x15.kv.v1.DeleteResponse2\xb3\x02\n" +
+	"\x06Delete\x12\x14.kv.v1.DeleteRequest\x1a\x15.kv.v1.DeleteResponse\x12M\n" +
+	"\x0eRegisterClient\x12\x1c.kv.v1.RegisterClientRequest\x1a\x1d.kv.v1.RegisterClientResponse2\xb3\x02\n" +
 	"\aCluster\x12>\n" +
 	"\tAddServer\x12\x17.kv.v1.AddServerRequest\x1a\x18.kv.v1.AddServerResponse\x12G\n" +
 	"\fRemoveServer\x12\x1a.kv.v1.RemoveServerRequest\x1a\x1b.kv.v1.RemoveServerResponse\x12D\n" +
@@ -1217,67 +1398,75 @@ func file_proto_kv_v1_kv_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_kv_v1_kv_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_kv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_proto_kv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_proto_kv_v1_kv_proto_goTypes = []any{
 	(Command_Op)(0),                    // 0: kv.v1.Command.Op
-	(*AddServerRequest)(nil),           // 1: kv.v1.AddServerRequest
-	(*AddServerResponse)(nil),          // 2: kv.v1.AddServerResponse
-	(*RemoveServerRequest)(nil),        // 3: kv.v1.RemoveServerRequest
-	(*RemoveServerResponse)(nil),       // 4: kv.v1.RemoveServerResponse
-	(*ListMembersRequest)(nil),         // 5: kv.v1.ListMembersRequest
-	(*ListMembersResponse)(nil),        // 6: kv.v1.ListMembersResponse
-	(*TransferLeadershipRequest)(nil),  // 7: kv.v1.TransferLeadershipRequest
-	(*TransferLeadershipResponse)(nil), // 8: kv.v1.TransferLeadershipResponse
-	(*Member)(nil),                     // 9: kv.v1.Member
-	(*RequestHeader)(nil),              // 10: kv.v1.RequestHeader
-	(*ResponseHeader)(nil),             // 11: kv.v1.ResponseHeader
-	(*PutRequest)(nil),                 // 12: kv.v1.PutRequest
-	(*PutResponse)(nil),                // 13: kv.v1.PutResponse
-	(*GetRequest)(nil),                 // 14: kv.v1.GetRequest
-	(*GetResponse)(nil),                // 15: kv.v1.GetResponse
-	(*DeleteRequest)(nil),              // 16: kv.v1.DeleteRequest
-	(*DeleteResponse)(nil),             // 17: kv.v1.DeleteResponse
-	(*Command)(nil),                    // 18: kv.v1.Command
-	(*StateSnapshot)(nil),              // 19: kv.v1.StateSnapshot
-	(*Session)(nil),                    // 20: kv.v1.Session
-	nil,                                // 21: kv.v1.StateSnapshot.DataEntry
-	nil,                                // 22: kv.v1.StateSnapshot.SessionsEntry
+	(*RegisterClientRequest)(nil),      // 1: kv.v1.RegisterClientRequest
+	(*RegisterClientResponse)(nil),     // 2: kv.v1.RegisterClientResponse
+	(*AddServerRequest)(nil),           // 3: kv.v1.AddServerRequest
+	(*AddServerResponse)(nil),          // 4: kv.v1.AddServerResponse
+	(*RemoveServerRequest)(nil),        // 5: kv.v1.RemoveServerRequest
+	(*RemoveServerResponse)(nil),       // 6: kv.v1.RemoveServerResponse
+	(*ListMembersRequest)(nil),         // 7: kv.v1.ListMembersRequest
+	(*ListMembersResponse)(nil),        // 8: kv.v1.ListMembersResponse
+	(*TransferLeadershipRequest)(nil),  // 9: kv.v1.TransferLeadershipRequest
+	(*TransferLeadershipResponse)(nil), // 10: kv.v1.TransferLeadershipResponse
+	(*Member)(nil),                     // 11: kv.v1.Member
+	(*RequestHeader)(nil),              // 12: kv.v1.RequestHeader
+	(*ResponseHeader)(nil),             // 13: kv.v1.ResponseHeader
+	(*PutRequest)(nil),                 // 14: kv.v1.PutRequest
+	(*PutResponse)(nil),                // 15: kv.v1.PutResponse
+	(*GetRequest)(nil),                 // 16: kv.v1.GetRequest
+	(*GetResponse)(nil),                // 17: kv.v1.GetResponse
+	(*DeleteRequest)(nil),              // 18: kv.v1.DeleteRequest
+	(*DeleteResponse)(nil),             // 19: kv.v1.DeleteResponse
+	(*Command)(nil),                    // 20: kv.v1.Command
+	(*StateSnapshot)(nil),              // 21: kv.v1.StateSnapshot
+	(*Session)(nil),                    // 22: kv.v1.Session
+	nil,                                // 23: kv.v1.StateSnapshot.DataEntry
+	nil,                                // 24: kv.v1.StateSnapshot.SessionsEntry
+	nil,                                // 25: kv.v1.StateSnapshot.RegisteredEntry
 }
 var file_proto_kv_v1_kv_proto_depIdxs = []int32{
-	11, // 0: kv.v1.AddServerResponse.header:type_name -> kv.v1.ResponseHeader
-	11, // 1: kv.v1.RemoveServerResponse.header:type_name -> kv.v1.ResponseHeader
-	11, // 2: kv.v1.ListMembersResponse.header:type_name -> kv.v1.ResponseHeader
-	9,  // 3: kv.v1.ListMembersResponse.members:type_name -> kv.v1.Member
-	11, // 4: kv.v1.TransferLeadershipResponse.header:type_name -> kv.v1.ResponseHeader
-	10, // 5: kv.v1.PutRequest.header:type_name -> kv.v1.RequestHeader
-	11, // 6: kv.v1.PutResponse.header:type_name -> kv.v1.ResponseHeader
-	10, // 7: kv.v1.GetRequest.header:type_name -> kv.v1.RequestHeader
-	11, // 8: kv.v1.GetResponse.header:type_name -> kv.v1.ResponseHeader
-	10, // 9: kv.v1.DeleteRequest.header:type_name -> kv.v1.RequestHeader
-	11, // 10: kv.v1.DeleteResponse.header:type_name -> kv.v1.ResponseHeader
-	0,  // 11: kv.v1.Command.op:type_name -> kv.v1.Command.Op
-	21, // 12: kv.v1.StateSnapshot.data:type_name -> kv.v1.StateSnapshot.DataEntry
-	22, // 13: kv.v1.StateSnapshot.sessions:type_name -> kv.v1.StateSnapshot.SessionsEntry
-	20, // 14: kv.v1.StateSnapshot.SessionsEntry.value:type_name -> kv.v1.Session
-	12, // 15: kv.v1.KV.Put:input_type -> kv.v1.PutRequest
-	14, // 16: kv.v1.KV.Get:input_type -> kv.v1.GetRequest
-	16, // 17: kv.v1.KV.Delete:input_type -> kv.v1.DeleteRequest
-	1,  // 18: kv.v1.Cluster.AddServer:input_type -> kv.v1.AddServerRequest
-	3,  // 19: kv.v1.Cluster.RemoveServer:input_type -> kv.v1.RemoveServerRequest
-	5,  // 20: kv.v1.Cluster.ListMembers:input_type -> kv.v1.ListMembersRequest
-	7,  // 21: kv.v1.Cluster.TransferLeadership:input_type -> kv.v1.TransferLeadershipRequest
-	13, // 22: kv.v1.KV.Put:output_type -> kv.v1.PutResponse
-	15, // 23: kv.v1.KV.Get:output_type -> kv.v1.GetResponse
-	17, // 24: kv.v1.KV.Delete:output_type -> kv.v1.DeleteResponse
-	2,  // 25: kv.v1.Cluster.AddServer:output_type -> kv.v1.AddServerResponse
-	4,  // 26: kv.v1.Cluster.RemoveServer:output_type -> kv.v1.RemoveServerResponse
-	6,  // 27: kv.v1.Cluster.ListMembers:output_type -> kv.v1.ListMembersResponse
-	8,  // 28: kv.v1.Cluster.TransferLeadership:output_type -> kv.v1.TransferLeadershipResponse
-	22, // [22:29] is the sub-list for method output_type
-	15, // [15:22] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	13, // 0: kv.v1.RegisterClientResponse.header:type_name -> kv.v1.ResponseHeader
+	13, // 1: kv.v1.AddServerResponse.header:type_name -> kv.v1.ResponseHeader
+	13, // 2: kv.v1.RemoveServerResponse.header:type_name -> kv.v1.ResponseHeader
+	13, // 3: kv.v1.ListMembersResponse.header:type_name -> kv.v1.ResponseHeader
+	11, // 4: kv.v1.ListMembersResponse.members:type_name -> kv.v1.Member
+	13, // 5: kv.v1.TransferLeadershipResponse.header:type_name -> kv.v1.ResponseHeader
+	12, // 6: kv.v1.PutRequest.header:type_name -> kv.v1.RequestHeader
+	13, // 7: kv.v1.PutResponse.header:type_name -> kv.v1.ResponseHeader
+	12, // 8: kv.v1.GetRequest.header:type_name -> kv.v1.RequestHeader
+	13, // 9: kv.v1.GetResponse.header:type_name -> kv.v1.ResponseHeader
+	12, // 10: kv.v1.DeleteRequest.header:type_name -> kv.v1.RequestHeader
+	13, // 11: kv.v1.DeleteResponse.header:type_name -> kv.v1.ResponseHeader
+	0,  // 12: kv.v1.Command.op:type_name -> kv.v1.Command.Op
+	23, // 13: kv.v1.StateSnapshot.data:type_name -> kv.v1.StateSnapshot.DataEntry
+	24, // 14: kv.v1.StateSnapshot.sessions:type_name -> kv.v1.StateSnapshot.SessionsEntry
+	25, // 15: kv.v1.StateSnapshot.registered:type_name -> kv.v1.StateSnapshot.RegisteredEntry
+	22, // 16: kv.v1.StateSnapshot.SessionsEntry.value:type_name -> kv.v1.Session
+	22, // 17: kv.v1.StateSnapshot.RegisteredEntry.value:type_name -> kv.v1.Session
+	14, // 18: kv.v1.KV.Put:input_type -> kv.v1.PutRequest
+	16, // 19: kv.v1.KV.Get:input_type -> kv.v1.GetRequest
+	18, // 20: kv.v1.KV.Delete:input_type -> kv.v1.DeleteRequest
+	1,  // 21: kv.v1.KV.RegisterClient:input_type -> kv.v1.RegisterClientRequest
+	3,  // 22: kv.v1.Cluster.AddServer:input_type -> kv.v1.AddServerRequest
+	5,  // 23: kv.v1.Cluster.RemoveServer:input_type -> kv.v1.RemoveServerRequest
+	7,  // 24: kv.v1.Cluster.ListMembers:input_type -> kv.v1.ListMembersRequest
+	9,  // 25: kv.v1.Cluster.TransferLeadership:input_type -> kv.v1.TransferLeadershipRequest
+	15, // 26: kv.v1.KV.Put:output_type -> kv.v1.PutResponse
+	17, // 27: kv.v1.KV.Get:output_type -> kv.v1.GetResponse
+	19, // 28: kv.v1.KV.Delete:output_type -> kv.v1.DeleteResponse
+	2,  // 29: kv.v1.KV.RegisterClient:output_type -> kv.v1.RegisterClientResponse
+	4,  // 30: kv.v1.Cluster.AddServer:output_type -> kv.v1.AddServerResponse
+	6,  // 31: kv.v1.Cluster.RemoveServer:output_type -> kv.v1.RemoveServerResponse
+	8,  // 32: kv.v1.Cluster.ListMembers:output_type -> kv.v1.ListMembersResponse
+	10, // 33: kv.v1.Cluster.TransferLeadership:output_type -> kv.v1.TransferLeadershipResponse
+	26, // [26:34] is the sub-list for method output_type
+	18, // [18:26] is the sub-list for method input_type
+	18, // [18:18] is the sub-list for extension type_name
+	18, // [18:18] is the sub-list for extension extendee
+	0,  // [0:18] is the sub-list for field type_name
 }
 
 func init() { file_proto_kv_v1_kv_proto_init() }
@@ -1291,7 +1480,7 @@ func file_proto_kv_v1_kv_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_kv_v1_kv_proto_rawDesc), len(file_proto_kv_v1_kv_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   22,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
