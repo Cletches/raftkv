@@ -3,6 +3,8 @@ package raft
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -112,6 +114,67 @@ func TestNoVoteWhenPersistFails(t *testing.T) {
 	}
 	if term, _, _ := n.Status(); term != 0 {
 		t.Fatalf("term moved to %d without being persisted", term)
+	}
+}
+
+// countingVotes grants every pre-vote and counts the real vote requests it
+// sees, which a node must not send if it could not persist its own vote.
+type countingVotes struct {
+	noTransport
+	mu        sync.Mutex
+	preVotes  int
+	realVotes int
+}
+
+func (c *countingVotes) RequestVote(_ context.Context, _ string, args *RequestVoteArgs) (*RequestVoteReply, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if args.PreVote {
+		c.preVotes++
+		return &RequestVoteReply{Term: args.Term - 1, VoteGranted: true}, nil
+	}
+	c.realVotes++
+	return &RequestVoteReply{Term: args.Term}, nil
+}
+
+func (c *countingVotes) counts() (pre, real int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.preVotes, c.realVotes
+}
+
+// A node that wins its pre-vote but can't write its new term and vote to
+// disk must not ask for votes: a crash would let it forget the vote it cast
+// for itself and vote again in that term. It stays a follower in its old
+// term and tries again after another timeout.
+func TestNoElectionWhenPersistFails(t *testing.T) {
+	for _, preVote := range []bool{true, false} {
+		t.Run(fmt.Sprintf("prevote=%v", preVote), func(t *testing.T) {
+			tr := &countingVotes{}
+			n, err := NewNode(Config{
+				ID: "a", Peers: []string{"a", "b", "c"},
+				Transport: tr, Stable: &failingStore{}, Log: &memLog{}, Seed: 1,
+				DisablePreVote: !preVote,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.Start()
+			defer n.Stop()
+
+			// Several election timeouts: each one tries, and fails, again.
+			time.Sleep(4 * DefaultElectionTimeoutMax)
+			pre, real := tr.counts()
+			if real != 0 {
+				t.Fatalf("sent %d vote requests without persisting its own vote", real)
+			}
+			if preVote && pre < 4 {
+				t.Fatalf("only %d pre-votes in 4 election timeouts; it should keep retrying", pre)
+			}
+			if term, state, _ := n.Status(); term != 0 || state != Follower {
+				t.Fatalf("term %d state %s, want term 0 follower", term, state)
+			}
+		})
 	}
 }
 

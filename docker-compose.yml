@@ -7,26 +7,29 @@ x-node: &node
   # keeps it down.
   restart: on-failure
 
+# Each node snapshots every 10 entries instead of the default 8192, so the
+# demo shows a returning node catching up from a snapshot within seconds.
+
 services:
   n1:
     <<: *node
-    command: ["-id", "n1"]
+    command: ["-id", "n1", "-snapshot-threshold", "10"]
     volumes: ["n1-data:/data"]
   n2:
     <<: *node
-    command: ["-id", "n2"]
+    command: ["-id", "n2", "-snapshot-threshold", "10"]
     volumes: ["n2-data:/data"]
   n3:
     <<: *node
-    command: ["-id", "n3"]
+    command: ["-id", "n3", "-snapshot-threshold", "10"]
     volumes: ["n3-data:/data"]
   n4:
     <<: *node
-    command: ["-id", "n4"]
+    command: ["-id", "n4", "-snapshot-threshold", "10"]
     volumes: ["n4-data:/data"]
   n5:
     <<: *node
-    command: ["-id", "n5"]
+    command: ["-id", "n5", "-snapshot-threshold", "10"]
     volumes: ["n5-data:/data"]
 
   # docker compose run --rm kvctl put city Accra

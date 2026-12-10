@@ -19,8 +19,6 @@ import (
 // makes the retry safe.
 const DefaultApplyTimeout = time.Second
 
-var errLostLeadership = errors.New("kv: leadership lost before the command committed")
-
 // Proposer is the part of *raft.Node the server needs.
 type Proposer interface {
 	Propose(cmd []byte) (index, term uint64, isLeader bool, err error)

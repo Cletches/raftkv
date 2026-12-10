@@ -17,5 +17,9 @@ jobs:
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: vet
         run: go vet ./...
+      - name: staticcheck
+        run: make lint
       - name: test
         run: go test -race -count=3 ./...
+      - name: fuzz
+        run: make fuzz FUZZTIME=10s
