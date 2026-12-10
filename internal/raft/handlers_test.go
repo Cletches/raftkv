@@ -20,6 +20,10 @@ func (noTransport) AppendEntries(context.Context, string, *AppendEntriesArgs) (*
 	return nil, errUnreachable
 }
 
+func (noTransport) InstallSnapshot(context.Context, string, *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	return nil, errUnreachable
+}
+
 type failingStore struct{ memStable }
 
 var errDiskFull = errors.New("disk full")
@@ -239,6 +243,10 @@ func (h *hangingTransport) RequestVote(ctx context.Context, _ string, args *Requ
 }
 
 func (h *hangingTransport) AppendEntries(ctx context.Context, _ string, _ *AppendEntriesArgs) (*AppendEntriesReply, error) {
+	return nil, h.hang(ctx)
+}
+
+func (h *hangingTransport) InstallSnapshot(ctx context.Context, _ string, _ *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
 	return nil, h.hang(ctx)
 }
 

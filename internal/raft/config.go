@@ -17,6 +17,13 @@ const (
 	DefaultRPCTimeout         = 100 * time.Millisecond
 
 	DefaultMaxEntriesPerAppend = 256
+
+	// DefaultSnapshotThreshold is how many entries are applied between
+	// snapshots. DefaultSnapshotTimeout bounds one InstallSnapshot RPC,
+	// which carries the whole state machine and so can't share the short
+	// RPC timeout.
+	DefaultSnapshotThreshold = 8192
+	DefaultSnapshotTimeout   = 5 * time.Second
 )
 
 // Config describes one node.
@@ -34,6 +41,27 @@ type Config struct {
 	// from a single goroutine. No-op entries (empty Command) are delivered
 	// too, so callers waiting on an index always see it. Nil discards.
 	Apply func(LogEntry)
+
+	// Snapshots stores the latest snapshot (DESIGN.md, Snapshots). Nil
+	// turns snapshots off and the log is never compacted. When it is set,
+	// TakeSnapshot and RestoreSnapshot must be set too.
+	Snapshots SnapshotStore
+	// TakeSnapshot returns an image of the state machine as of the last
+	// entry passed to Apply. It is called on the apply goroutine, between
+	// Apply calls, so nothing changes the state machine while it runs.
+	TakeSnapshot func() ([]byte, error)
+	// RestoreSnapshot replaces the state machine with a snapshot's image.
+	// NewNode calls it for the stored snapshot; after that it is called
+	// on the apply goroutine when the leader sends a snapshot. Apply then
+	// continues with the entry after s.Index.
+	RestoreSnapshot func(s Snapshot) error
+	// SnapshotThreshold is how many entries are applied after one
+	// snapshot before the next is taken and the log compacted. Zero means
+	// DefaultSnapshotThreshold.
+	SnapshotThreshold uint64
+	// SnapshotTimeout bounds one InstallSnapshot RPC. Zero means
+	// DefaultSnapshotTimeout.
+	SnapshotTimeout time.Duration
 
 	// MaxEntriesPerAppend caps the entries in one AppendEntries call.
 	// Zero means DefaultMaxEntriesPerAppend.
@@ -88,11 +116,15 @@ func (c *Config) withDefaults() (Config, error) {
 	if out.Transport == nil || out.Stable == nil || out.Log == nil {
 		return out, errors.New("raft: config needs a Transport, a StableStore, and a LogStore")
 	}
+	if (out.Snapshots != nil) != (out.TakeSnapshot != nil) || (out.Snapshots != nil) != (out.RestoreSnapshot != nil) {
+		return out, errors.New("raft: Snapshots, TakeSnapshot and RestoreSnapshot must be set together")
+	}
 	for name, d := range map[string]time.Duration{
 		"ElectionTimeoutMin": out.ElectionTimeoutMin,
 		"ElectionTimeoutMax": out.ElectionTimeoutMax,
 		"HeartbeatInterval":  out.HeartbeatInterval,
 		"RPCTimeout":         out.RPCTimeout,
+		"SnapshotTimeout":    out.SnapshotTimeout,
 	} {
 		if d < 0 {
 			return out, fmt.Errorf("raft: %s must not be negative, got %v", name, d)
@@ -115,6 +147,12 @@ func (c *Config) withDefaults() (Config, error) {
 	}
 	if out.RPCTimeout == 0 {
 		out.RPCTimeout = DefaultRPCTimeout
+	}
+	if out.SnapshotThreshold == 0 {
+		out.SnapshotThreshold = DefaultSnapshotThreshold
+	}
+	if out.SnapshotTimeout == 0 {
+		out.SnapshotTimeout = DefaultSnapshotTimeout
 	}
 	if out.ElectionTimeoutMax <= out.ElectionTimeoutMin {
 		return out, errors.New("raft: ElectionTimeoutMax must be greater than ElectionTimeoutMin")

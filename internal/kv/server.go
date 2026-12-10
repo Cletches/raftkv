@@ -182,6 +182,42 @@ func (s *Server) Put(ctx context.Context, req *kvv1.PutRequest) (*kvv1.PutRespon
 	return &kvv1.PutResponse{Header: h}, nil
 }
 
+// TakeSnapshot is the raft.Config.TakeSnapshot callback. Raft calls it on
+// the apply goroutine, so the state machine is exactly at the last entry
+// Apply saw.
+func (s *Server) TakeSnapshot() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sm.Snapshot()
+}
+
+// RestoreSnapshot is the raft.Config.RestoreSnapshot callback: it replaces
+// the state machine with the snapshot's.
+func (s *Server) RestoreSnapshot(snap raft.Snapshot) error {
+	sm, err := RestoreStateMachine(snap.Data)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sm = sm
+	s.applied = snap.Index
+	close(s.appliedCh)
+	s.appliedCh = make(chan struct{})
+	// A write waiting at an index the snapshot covers will never see its
+	// own Apply. It may or may not be in the snapshot; we can't tell, so
+	// report the leadership change. The client retries with the same
+	// sequence number, and the dedupe table (restored above) answers if
+	// it did commit.
+	for idx, w := range s.waiters {
+		if idx <= snap.Index {
+			close(w.lost)
+			delete(s.waiters, idx)
+		}
+	}
+	return nil
+}
+
 // Get implements kvv1.KVServer. It serves the read from this node's state
 // machine without writing to the log, using ReadIndex (DESIGN.md, Reads):
 // the leader confirms with a majority that it still leads, then answers

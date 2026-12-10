@@ -59,6 +59,14 @@ func (t *faultTransport) AppendEntries(ctx context.Context, peer string, args *r
 	return t.inner.AppendEntries(ctx, peer, args)
 }
 
+func (t *faultTransport) InstallSnapshot(ctx context.Context, peer string, args *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error) {
+	if t.f.blocked(t.from, peer) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return t.inner.InstallSnapshot(ctx, peer, args)
+}
+
 // --- the model ------------------------------------------------------------
 
 type opKind int
@@ -140,10 +148,28 @@ func TestLinearizableUnderFaults(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
-	fault := &netFault{isolated: map[string]bool{}}
-	c := startClusterWith(t, 5, func(id string, inner raft.Transport) raft.Transport {
-		return &faultTransport{from: id, inner: inner, f: fault}
+	t.Run("full log", func(t *testing.T) {
+		t.Parallel()
+		runLinearizable(t, nil)
 	})
+	// Snapshots every 25 entries, so cut-off and killed nodes come back
+	// through InstallSnapshot and restarts load from a snapshot.
+	t.Run("snapshots", func(t *testing.T) {
+		t.Parallel()
+		c := runLinearizable(t, func(cfg *raft.Config) { cfg.SnapshotThreshold = 25 })
+		for _, id := range c.ids() {
+			if snap := c.storedSnapshot(id); snap.Index == 0 {
+				t.Errorf("node %s never took or installed a snapshot; this variant tested nothing", id)
+			}
+		}
+	})
+}
+
+func runLinearizable(t *testing.T, tune func(*raft.Config)) *testCluster {
+	fault := &netFault{isolated: map[string]bool{}}
+	c := startClusterTuned(t, 5, func(id string, inner raft.Transport) raft.Transport {
+		return &faultTransport{from: id, inner: inner, f: fault}
+	}, tune)
 	c.leader()
 
 	const (
@@ -275,4 +301,5 @@ func TestLinearizableUnderFaults(t *testing.T) {
 		}
 		t.Fatalf("history is not linearizable (visualization: %s)", path)
 	}
+	return c
 }

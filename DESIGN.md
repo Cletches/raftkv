@@ -1,6 +1,6 @@
 # raftkv v1 design
 
-Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote and check-quorum came after v1.0.0 and are described in their own sections.
+Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote, check-quorum, and snapshots came after v1.0.0 and are described in their own sections.
 
 ## Goals and non-goals
 
@@ -18,7 +18,6 @@ v1 is a 5-node Raft cluster in Go that elects a leader, replicates a log to ever
 
 **Out of scope for v1**
 
-- Snapshots and log compaction (the log grows without bound)
 - Cluster membership changes (the peer list is fixed at startup)
 - Lease-based reads (ReadIndex reads were added after v1.0.0; see Reads)
 - Multi-Raft, sharding, auth, TLS
@@ -127,8 +126,44 @@ The leader is the only node that accepts writes. An entry is committed once a ma
 
 - **State file:** `currentTerm` and `votedFor`, written to a temp file, fsynced, renamed over the old file, then the directory is fsynced.
 - **Log:** an append-only file of length-prefixed records, each with a CRC32. Truncation after a conflict rewrites the tail and fsyncs.
-- **Restart:** load the state file, replay the log, and stop at the first record with a bad CRC (a torn write). Start as a follower with `commitIndex = 0`. The KV store is rebuilt by re-applying the log as the leader re-commits it.
-- **Not persisted:** `commitIndex`, `lastApplied`, `nextIndex`, `matchIndex`, and the KV map. All of them are rebuilt from the log.
+- **Snapshot file:** the latest snapshot (see Snapshots), replaced the same way as the state file and checked with a CRC32.
+- **Restart:** load the state file and the snapshot, then the log, stopping at the first record with a bad CRC (a torn write). Restore the KV store from the snapshot and start as a follower with `commitIndex` at the snapshot's index (0 with none). The entries after it are re-applied as the leader re-commits them.
+- **Not persisted:** `commitIndex`, `lastApplied`, `nextIndex`, and `matchIndex`. The KV map is persisted only inside snapshots; everything after the latest snapshot is rebuilt from the log.
+
+## Snapshots and log compaction
+
+Without compaction the log grows forever, a restart replays all of it, and a follower that was away catches up one AppendEntries batch at a time. Each node therefore takes snapshots on its own, and the leader sends one to a follower that needs entries it no longer has (Raft paper, section 7).
+
+**Taking a snapshot.** After applying a batch, a node checks how many entries it has applied since its last snapshot. At 8192 (`-snapshot-threshold`; `Config.SnapshotThreshold`), it asks the state machine for an image. That happens on the apply goroutine between `Apply` calls, so the image is exactly the state after the last applied entry, with no locking in the state machine. The image holds the whole map and the per-client dedupe table: without the table, a client's retry that arrives after a snapshot would apply twice. The node then:
+
+1. Saves the snapshot (index, term, image) to its file, atomically and fsynced. Until this is durable, the log is the only record of those entries.
+2. Compacts the log: deletes every entry through the snapshot's index. If entries remain, they are copied to a new file that is fsynced and renamed over the old one.
+
+The in-memory log keeps a sentinel at position 0 holding the snapshot's index and term, so the AppendEntries consistency check still works for an entry just after the snapshot, and the election check still sees the right last term when the log is empty.
+
+**Crash at any point.** On restart the node loads the snapshot, then the log, and reconciles them:
+
+- Entries at or below the snapshot's index are still there (the crash came between steps 1 and 2): they are dropped.
+- The log holds the snapshot's last entry with a different term (a crash while installing a leader's snapshot, below): every entry goes, because the later ones came from a log the leader overruled.
+- The log starts after the snapshot's index + 1, or after entry 1 with no snapshot: something was lost, and the node refuses to start.
+
+**Sending a snapshot.** When a follower's `nextIndex` falls at or below the leader's snapshot index, the leader sends InstallSnapshot instead of AppendEntries. It carries the term, the leader's ID and the whole snapshot. The follower:
+
+1. Applies the usual term rules: refuse a stale term; step down for a newer one; treat it as contact from the leader.
+2. Ignores a snapshot at or below its own `commitIndex`: it already has that state, and installing it would move the state machine backwards.
+3. Saves the snapshot durably, then compacts its log. If it holds the snapshot's last entry with the same term, the entries after it match the leader's and are kept. Otherwise its whole log is discarded.
+4. Sets `commitIndex` and `lastApplied` to the snapshot's index and hands the image to its apply goroutine, which restores the state machine before applying anything later.
+
+A reply in the leader's term counts like an AppendEntries reply: it confirms reads, satisfies check-quorum, and moves `matchIndex` and `nextIndex` past the snapshot. A delayed AppendEntries that starts inside what a follower has already compacted is accepted: those entries are committed, so they match by definition and are skipped.
+
+**Unreachable followers.** A snapshot can take seconds to send, so InstallSnapshot has its own timeout (5 s; `Config.SnapshotTimeout`), and at most one is in flight per follower. The leader sends it only to a follower that answered within the last 300 ms. To one that is down or cut off, it sends ordinary AppendEntries from just after the snapshot instead. Those cost nothing if the follower stays away. If it comes back, its answer clears the way for the snapshot on the next heartbeat. If it already holds the snapshot's last entry, the probe succeeds and no snapshot is needed. Without this, a snapshot sent into a partition would hang for its full timeout and delay the follower's catch-up by that long after the partition heals.
+
+**Costs and limits.**
+
+- A snapshot is held in memory and sent in one gRPC message. Nodes accept messages up to 256 MiB, so the state machine's encoded size must stay under that. Chunked transfer (thesis, section 5.1) is not implemented.
+- Saving a snapshot and compacting happen while holding the node's lock, so a large snapshot briefly delays heartbeats and RPC handling. Doing it outside the lock would let an older local snapshot overwrite a newer one installed from the leader.
+- **Upgrading.** Nodes from v1.2 and earlier don't implement InstallSnapshot. Logs from earlier versions load unchanged, but a v1.2 follower that falls behind a v1.3 leader's snapshot can't catch up until it is upgraded. Upgrade every node before the logs reach the snapshot threshold.
+
 
 ## KV store and client API
 
@@ -220,6 +255,7 @@ Decided 2026-12-03:
 | Cluster size | Fixed at 5 nodes, which tolerates 2 failures |
 | Reads | Through the log in v1.0.0; ReadIndex since (see Reads) |
 | Disruptive elections | PreVote and check-quorum, both on by default (added after v1.1.0) |
+| Log growth | Snapshots every 8192 applied entries, sent whole in one InstallSnapshot RPC (added after v1.2.0) |
 | Demo | `docker compose` with 5 nodes and a kill-the-leader script |
 | Old code | Start fully clean, reuse nothing |
 | Module path | `github.com/Cletches/raftkv` |

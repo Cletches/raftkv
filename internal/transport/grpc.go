@@ -24,6 +24,18 @@ import (
 type Handler interface {
 	HandleRequestVote(*raft.RequestVoteArgs) (*raft.RequestVoteReply, error)
 	HandleAppendEntries(*raft.AppendEntriesArgs) (*raft.AppendEntriesReply, error)
+	HandleInstallSnapshot(*raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error)
+}
+
+// MaxMessageSize caps one gRPC message in either direction. gRPC's default
+// of 4 MiB is too small for a snapshot, which carries the whole state
+// machine in one InstallSnapshot call.
+const MaxMessageSize = 256 << 20
+
+// ServerOptions returns the options a gRPC server needs to accept the
+// messages Client sends.
+func ServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{grpc.MaxRecvMsgSize(MaxMessageSize), grpc.MaxSendMsgSize(MaxMessageSize)}
 }
 
 // Server serves the Raft gRPC service for one node.
@@ -60,6 +72,23 @@ func (s *Server) AppendEntries(_ context.Context, req *raftv1.AppendEntriesReque
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	return &raftv1.AppendEntriesResponse{Term: reply.Term, Success: reply.Success}, nil
+}
+
+// InstallSnapshot implements raftv1.RaftServer.
+func (s *Server) InstallSnapshot(_ context.Context, req *raftv1.InstallSnapshotRequest) (*raftv1.InstallSnapshotResponse, error) {
+	reply, err := s.h.HandleInstallSnapshot(&raft.InstallSnapshotArgs{
+		Term:     req.GetTerm(),
+		LeaderID: req.GetLeaderId(),
+		Snapshot: raft.Snapshot{
+			Index: req.GetLastIncludedIndex(),
+			Term:  req.GetLastIncludedTerm(),
+			Data:  req.GetData(),
+		},
+	})
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	return &raftv1.InstallSnapshotResponse{Term: reply.Term}, nil
 }
 
 // reconnectParams keeps gRPC's reconnect backoff under the 150 ms minimum
@@ -133,7 +162,8 @@ func (c *Client) stub(peer string) (raftv1.RaftClient, error) {
 	// v1 runs without TLS (see DESIGN.md, out of scope).
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithConnectParams(reconnectParams))
+		grpc.WithConnectParams(reconnectParams),
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxMessageSize), grpc.MaxCallRecvMsgSize(MaxMessageSize)))
 	if err != nil {
 		return nil, fmt.Errorf("transport: dial %s: %w", peer, err)
 	}
@@ -215,4 +245,24 @@ func appendArgsFromProto(req *raftv1.AppendEntriesRequest) *raft.AppendEntriesAr
 		a.Entries = append(a.Entries, raft.LogEntry{Index: e.GetIndex(), Term: e.GetTerm(), Command: e.GetCommand()})
 	}
 	return a
+}
+
+// InstallSnapshot implements raft.Transport.
+func (c *Client) InstallSnapshot(ctx context.Context, peer string, args *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error) {
+	stub, err := c.stub(peer)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := stub.InstallSnapshot(ctx, &raftv1.InstallSnapshotRequest{
+		Term:              args.Term,
+		LeaderId:          args.LeaderID,
+		LastIncludedIndex: args.Snapshot.Index,
+		LastIncludedTerm:  args.Snapshot.Term,
+		Data:              args.Snapshot.Data,
+	})
+	c.record(peer, err)
+	if err != nil {
+		return nil, err
+	}
+	return &raft.InstallSnapshotReply{Term: resp.GetTerm()}, nil
 }

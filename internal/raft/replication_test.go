@@ -287,7 +287,20 @@ func TestReplicationUnderChaos(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
-	c := newCluster(t, 5, 15)
+	t.Run("full log", func(t *testing.T) {
+		t.Parallel()
+		runReplicationChaos(t, nil)
+	})
+	// Snapshots every 20 entries, while followers fall behind, restart,
+	// and are sent snapshots mid-chaos.
+	t.Run("snapshots", func(t *testing.T) {
+		t.Parallel()
+		runReplicationChaos(t, smallSnapshots(20))
+	})
+}
+
+func runReplicationChaos(t *testing.T, tune func(*Config)) {
+	c := newClusterWith(t, 5, 15, tune)
 	c.net.setUnreliable(0.1, 20*time.Millisecond)
 	rng := rand.New(rand.NewSource(15))
 
@@ -332,5 +345,12 @@ func TestReplicationUnderChaos(t *testing.T) {
 		t.Fatalf("only %d commands committed during chaos; expected progress", len(ref))
 	}
 	checkSameApplied(t, c, ref)
-	t.Logf("%d commands committed", len(ref))
+	restores := 0
+	for _, id := range c.ids {
+		restores += c.restoreCount(id)
+	}
+	t.Logf("%d commands committed, %d snapshots restored", len(ref), restores)
+	if tune != nil && restores == 0 {
+		t.Fatal("no node restored a snapshot; the snapshot variant tested nothing")
+	}
 }

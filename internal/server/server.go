@@ -30,6 +30,9 @@ type Config struct {
 	// WrapTransport, if set, wraps the peer transport. Tests use it to
 	// inject network partitions.
 	WrapTransport func(id string, t raft.Transport) raft.Transport
+	// SnapshotThreshold is how many entries are applied between snapshots.
+	// Zero means raft.DefaultSnapshotThreshold.
+	SnapshotThreshold uint64
 	// TuneRaft, if set, adjusts the Raft config before the node is built.
 	// Tests use it to turn off check-quorum.
 	TuneRaft func(*raft.Config)
@@ -77,6 +80,11 @@ func Start(cfg Config) (*Node, error) {
 		Log:       logStore,
 		Apply:     kvs.Apply,
 		Logf:      cfg.Logf,
+
+		Snapshots:         storage.NewFileSnapshotStore(filepath.Join(cfg.DataDir, "raft.snapshot")),
+		TakeSnapshot:      kvs.TakeSnapshot,
+		RestoreSnapshot:   kvs.RestoreSnapshot,
+		SnapshotThreshold: cfg.SnapshotThreshold,
 	}
 	if cfg.TuneRaft != nil {
 		cfg.TuneRaft(&rcfg)
@@ -96,7 +104,7 @@ func Start(cfg Config) (*Node, error) {
 			return nil, fmt.Errorf("server: listen: %w", err)
 		}
 	}
-	g := grpc.NewServer()
+	g := grpc.NewServer(transport.ServerOptions()...)
 	transport.NewServer(rn).Register(g)
 	kvs.Register(g)
 

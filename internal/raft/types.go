@@ -34,8 +34,9 @@ func (s State) String() string {
 	}
 }
 
-// LogEntry is one entry in the replicated log. Index 0 is a sentinel that
-// every log starts with, so real entries begin at index 1.
+// LogEntry is one entry in the replicated log. Real entries begin at
+// index 1. Once a snapshot has replaced the start of the log, the entries
+// it covers are gone and the log begins after it.
 type LogEntry struct {
 	Index   uint64
 	Term    uint64
@@ -77,11 +78,26 @@ type AppendEntriesReply struct {
 	Success bool
 }
 
+// InstallSnapshotArgs is sent by the leader to a follower that needs
+// entries the leader has already compacted away. The snapshot replaces
+// the follower's state machine and every log entry through its Index.
+type InstallSnapshotArgs struct {
+	Term     uint64
+	LeaderID string
+	Snapshot Snapshot
+}
+
+// InstallSnapshotReply is the answer to InstallSnapshotArgs.
+type InstallSnapshotReply struct {
+	Term uint64
+}
+
 // Transport sends RPCs to other nodes. Implementations must respect the
 // context deadline so a slow or dead peer can't block the caller.
 type Transport interface {
 	RequestVote(ctx context.Context, peer string, args *RequestVoteArgs) (*RequestVoteReply, error)
 	AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error)
+	InstallSnapshot(ctx context.Context, peer string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
 }
 
 // StableStore holds the state that must survive a crash: the current term
@@ -92,14 +108,40 @@ type StableStore interface {
 	SaveState(term uint64, votedFor string) error
 }
 
-// LogStore holds the replicated log on disk. Entries start at index 1 and
-// have no gaps. Append and TruncateFrom must not return until the change
-// is durable (fsynced): a follower replies success right after Append.
+// LogStore holds the replicated log on disk. Entries have no gaps; they
+// start at index 1, or later once the log has been compacted. Append,
+// TruncateFrom and Compact must not return until the change is durable
+// (fsynced): a follower replies success right after Append.
 type LogStore interface {
+	// Load returns every stored entry in index order.
 	Load() ([]LogEntry, error)
 	Append(entries []LogEntry) error
 	// TruncateFrom deletes the entry at index and all later entries.
 	TruncateFrom(index uint64) error
+	// Compact deletes every entry with an index at or below through. If
+	// that empties the log, the next Append starts at through+1. A store
+	// may forget that position across a reopen when the log is empty:
+	// NewNode calls Compact again with the snapshot's index after Load.
+	Compact(through uint64) error
+}
+
+// Snapshot is an image of the state machine after applying every log
+// entry through Index. Term is that entry's term, kept so the log
+// consistency check still works at the snapshot's edge.
+type Snapshot struct {
+	Index uint64
+	Term  uint64
+	Data  []byte
+}
+
+// SnapshotStore holds a node's most recent snapshot. Save must not return
+// until the snapshot is durable, and must replace the old one atomically:
+// after a crash, Load returns either the old snapshot or the new one.
+type SnapshotStore interface {
+	// LoadSnapshot returns the stored snapshot, or a zero Snapshot (Index
+	// 0) if there is none.
+	LoadSnapshot() (Snapshot, error)
+	SaveSnapshot(Snapshot) error
 }
 
 // ErrStopped is returned by RPC handlers after the node has been stopped.

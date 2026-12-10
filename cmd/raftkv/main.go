@@ -18,7 +18,8 @@ func main() {
 	id := flag.String("id", "", "this node's ID, as listed in the config file")
 	cfgPath := flag.String("config", "cluster.json", "cluster config file")
 	dataDir := flag.String("data", "", "directory for this node's state and log (default ./data/<id>)")
-	verbose := flag.Bool("v", false, "log elections and leadership changes")
+	verbose := flag.Bool("v", false, "log elections, leadership changes and snapshots")
+	snapEvery := flag.Uint64("snapshot-threshold", 0, "entries to apply between snapshots (0 = 8192)")
 	flag.Parse()
 
 	if *id == "" {
@@ -31,7 +32,7 @@ func main() {
 	if *dataDir == "" {
 		*dataDir = "data/" + *id
 	}
-	cfg := server.Config{ID: *id, Addrs: cluster.Nodes, DataDir: *dataDir}
+	cfg := server.Config{ID: *id, Addrs: cluster.Nodes, DataDir: *dataDir, SnapshotThreshold: *snapEvery}
 	if *verbose {
 		cfg.Logf = log.Printf
 	}

@@ -226,6 +226,12 @@ func TestElectionSafetyUnderChaos(t *testing.T) {
 }
 
 func runElectionChaos(t *testing.T, seed int64) {
+	// Even seeds snapshot every few entries, so snapshots, installs and
+	// elections interleave; odd seeds keep the whole log.
+	var tune func(*Config)
+	if seed%2 == 0 {
+		tune = smallSnapshots(3)
+	}
 	// Registered before the cluster, so it runs after the cluster's own
 	// cleanup has reported any safety violation.
 	t.Cleanup(func() {
@@ -234,7 +240,7 @@ func runElectionChaos(t *testing.T, seed int64) {
 		}
 	})
 
-	c := newCluster(t, 5, seed)
+	c := newClusterWith(t, 5, seed, tune)
 	c.net.setUnreliable(0.1, 20*time.Millisecond)
 	// A different stream from the network's own rng, which also starts
 	// from seed.

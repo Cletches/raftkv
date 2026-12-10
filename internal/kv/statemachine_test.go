@@ -86,3 +86,79 @@ func TestServerApplyMatchesTerm(t *testing.T) {
 		t.Fatalf("%d waiters left behind", len(s.waiters))
 	}
 }
+
+// A snapshot carries the data and the dedupe table: after a restore, a
+// retry of a write that is already in the snapshot is still recognised.
+func TestStateMachineSnapshotRoundTrip(t *testing.T) {
+	sm := NewStateMachine()
+	sm.Apply(put("c1", 1, "a", "1"))
+	sm.Apply(put("c1", 2, "b", ""))
+	sm.Apply(del("c1", 3, "a"))
+	sm.Apply(put("c2", 7, "c", "3"))
+	sm.Apply(get("c2", 8, "c")) // a v1.0.0 logged read, with a result
+
+	b, err := sm.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := sm.Snapshot()
+	if err != nil || string(again) != string(b) {
+		t.Fatal("two snapshots of the same state differ")
+	}
+	got, err := RestoreStateMachine(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := got.Get("a"); r.Found {
+		t.Fatalf("deleted key a restored: %+v", r)
+	}
+	if r := got.Get("b"); !r.Found || len(r.Value) != 0 {
+		t.Fatalf("empty value for b lost: %+v", r)
+	}
+	if r := got.Get("c"); !r.Found || string(r.Value) != "3" {
+		t.Fatalf("Get(c) = %+v", r)
+	}
+	// c1's put a=1 (seq 1) is old: replaying it must not bring a back.
+	got.Apply(put("c1", 1, "a", "1"))
+	if r := got.Get("a"); r.Found {
+		t.Fatal("a retried write from before the snapshot was applied again")
+	}
+	// c2's last result is replayed, not recomputed.
+	if r := got.Apply(get("c2", 8, "c")); !r.Found || string(r.Value) != "3" {
+		t.Fatalf("duplicate of c2's last op = %+v, want its stored result", r)
+	}
+	if _, err := RestoreStateMachine([]byte{0xff, 0xff}); err == nil {
+		t.Fatal("RestoreStateMachine accepted garbage")
+	}
+}
+
+// Restoring a snapshot releases writes waiting at indexes it covers: they
+// will never see their own Apply.
+func TestRestoreReleasesCoveredWaiters(t *testing.T) {
+	s := NewServer()
+	covered := &waiter{term: 1, done: make(chan Result, 1), lost: make(chan struct{})}
+	later := &waiter{term: 1, done: make(chan Result, 1), lost: make(chan struct{})}
+	s.waiters[5] = covered
+	s.waiters[9] = later
+
+	img, err := NewStateMachine().Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RestoreSnapshot(raft.Snapshot{Index: 7, Term: 2, Data: img}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-covered.lost:
+	default:
+		t.Fatal("waiter at index 5 not released by a snapshot through 7")
+	}
+	select {
+	case <-later.lost:
+		t.Fatal("waiter at index 9 released by a snapshot through 7")
+	default:
+	}
+	if s.applied != 7 {
+		t.Fatalf("applied = %d, want 7", s.applied)
+	}
+}
