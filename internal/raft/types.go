@@ -48,6 +48,10 @@ type RequestVoteArgs struct {
 	CandidateID  string
 	LastLogIndex uint64
 	LastLogTerm  uint64
+	// PreVote marks a pre-vote: Term is the term the candidate would
+	// stand in, and the receiver answers whether it would vote without
+	// changing its own state (DESIGN.md, PreVote).
+	PreVote bool
 }
 
 // RequestVoteReply is the answer to RequestVoteArgs.

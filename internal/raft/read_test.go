@@ -40,7 +40,9 @@ func TestReadIndexCoversCommittedWrites(t *testing.T) {
 // leads (there's no check-quorum), but it must not confirm a read, because
 // the majority side may already have committed newer writes.
 func TestReadIndexNeedsMajority(t *testing.T) {
-	c := newCluster(t, 5, 23)
+	// Check-quorum off: this tests ReadIndex's own majority check, not the
+	// step-down that would otherwise end the read early.
+	c := newClusterWith(t, 5, 23, func(cfg *Config) { cfg.DisableCheckQuorum = true })
 	old := c.checkOneLeader()
 	minority := []string{old, c.without(old)[0]}
 	c.partition(minority...)
@@ -51,16 +53,16 @@ func TestReadIndexNeedsMajority(t *testing.T) {
 	if err == nil {
 		t.Fatalf("cut-off leader %s confirmed a read at index %d", old, idx)
 	}
-	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrNotLeader) {
-		t.Fatalf("ReadIndex: err = %v, want a timeout or ErrNotLeader", err)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ReadIndex: err = %v, want a timeout", err)
 	}
 }
 
 // A read waiting on a cut-off leader fails with ErrNotLeader as soon as
 // that leader learns of a newer term, instead of hanging until its
-// context ends.
+// context ends. Check-quorum is off so only the newer term can end it.
 func TestReadIndexFailsWhenLeaderStepsDown(t *testing.T) {
-	c := newCluster(t, 5, 24)
+	c := newClusterWith(t, 5, 24, func(cfg *Config) { cfg.DisableCheckQuorum = true })
 	old := c.checkOneLeader()
 	majority := c.without(old)
 	c.partition(old)
@@ -86,6 +88,29 @@ func TestReadIndexFailsWhenLeaderStepsDown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("read on the deposed leader still waiting 3s after the partition healed")
+	}
+}
+
+// With check-quorum, a read waiting on a cut-off leader fails with
+// ErrNotLeader once the leader notices it has lost its majority, without
+// waiting for the partition to heal.
+func TestReadIndexFailsOnCheckQuorum(t *testing.T) {
+	c := newCluster(t, 5, 25)
+	old := c.checkOneLeader()
+	c.partition(old)
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.node(old).ReadIndex(context.Background())
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrNotLeader) {
+			t.Fatalf("ReadIndex: err = %v, want ErrNotLeader", err)
+		}
+	case <-time.After(3 * DefaultElectionTimeoutMax):
+		t.Fatal("read on the cut-off leader still waiting; check-quorum should have ended it")
 	}
 }
 

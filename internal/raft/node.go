@@ -55,6 +55,19 @@ type Node struct {
 	// not cover everything earlier leaders committed, so reads wait.
 	termCommitted chan struct{}
 
+	// PreVote state (DESIGN.md, PreVote). preVoteRound numbers this
+	// node's pre-vote rounds; hearing from a leader or starting a new
+	// round bumps it, so replies to an abandoned round are ignored.
+	preVoteRound uint64
+	// lastLeaderContact is when this node last accepted AppendEntries from
+	// a leader. Within ElectionTimeoutMin of it, the node refuses
+	// pre-votes: it has a working leader and sees no reason to replace it.
+	lastLeaderContact time.Time
+
+	// Check-quorum state (leader only, DESIGN.md, Check-quorum): when each
+	// peer last answered an AppendEntries in this term.
+	lastAck map[string]time.Time
+
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
 	rng              *rand.Rand
@@ -327,17 +340,104 @@ func (n *Node) tick(now time.Time) {
 	}
 	switch n.state {
 	case Leader:
+		if !n.cfg.DisableCheckQuorum && !n.quorumActiveLocked(now) {
+			// Keep the term: nothing newer has been seen, and raising it
+			// would disrupt the majority when the partition heals.
+			n.logf("no majority heard from within %v; stepping down in term %d",
+				n.cfg.ElectionTimeoutMax, n.currentTerm)
+			n.stepDownLocked(n.currentTerm) // same term: nothing to persist
+			n.leaderID = ""
+			return
+		}
 		if !now.Before(n.nextHeartbeat) {
 			n.broadcastLocked()
 		}
 	default:
 		if !now.Before(n.electionDeadline) {
-			n.startElectionLocked()
+			if n.cfg.DisablePreVote {
+				n.startElectionLocked()
+			} else {
+				n.startPreVoteLocked()
+			}
 		}
 	}
 }
 
+// quorumActiveLocked reports whether a majority, counting this leader, has
+// answered within ElectionTimeoutMax. Any answer in the current term
+// counts, matching log or not: it shows the peer still accepts us.
+func (n *Node) quorumActiveLocked(now time.Time) bool {
+	active := 1 // this leader
+	for _, p := range n.peers {
+		if now.Sub(n.lastAck[p]) < n.cfg.ElectionTimeoutMax {
+			active++
+		}
+	}
+	return n.hasMajority(active)
+}
+
 // --- elections -----------------------------------------------------------
+
+// startPreVoteLocked asks every peer whether it would vote for this node in
+// the next term. Nothing changes here: no term, no vote, no role. Only
+// when a majority says yes does the node start a real election, so a node
+// that can't win (cut off, or behind on its log) never raises its term.
+func (n *Node) startPreVoteLocked() {
+	n.resetElectionTimerLocked() // no answer in time: try again
+	n.preVoteRound++
+	round := n.preVoteRound
+	args := &RequestVoteArgs{
+		Term:         n.currentTerm + 1,
+		CandidateID:  n.cfg.ID,
+		LastLogIndex: n.lastLogIndexLocked(),
+		LastLogTerm:  n.lastLogTermLocked(),
+		PreVote:      true,
+	}
+	votes := 1 // our own
+	if n.hasMajority(votes) {
+		n.startElectionLocked()
+		return
+	}
+	n.logf("starting pre-vote for term %d", args.Term)
+	for _, peer := range n.peers {
+		n.wg.Add(1)
+		go n.requestPreVote(peer, args, round, &votes)
+	}
+}
+
+func (n *Node) requestPreVote(peer string, args *RequestVoteArgs, round uint64, votes *int) {
+	defer n.wg.Done()
+	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
+	defer cancel()
+	reply, err := n.cfg.Transport.RequestVote(ctx, peer, args)
+	if err != nil {
+		return
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stopped {
+		return
+	}
+	// A refusal carries the peer's term; if it is newer, we were behind.
+	// A grant can carry a newer term too, from a node that predates
+	// PreVote and took this for a real vote; adopting it would push our
+	// election a term further for nothing.
+	if !reply.VoteGranted && reply.Term > n.currentTerm {
+		n.stepDownLocked(reply.Term)
+		return
+	}
+	// Ignore replies to a round we have abandoned, or that no longer
+	// matches our term.
+	if !reply.VoteGranted || round != n.preVoteRound || n.state == Leader || n.currentTerm+1 != args.Term {
+		return
+	}
+	*votes++
+	if n.hasMajority(*votes) {
+		n.preVoteRound++ // later grants for this round change nothing
+		n.startElectionLocked()
+	}
+}
 
 func (n *Node) startElectionLocked() {
 	term := n.currentTerm + 1
@@ -415,6 +515,12 @@ func (n *Node) becomeLeaderLocked() {
 	// this one.
 	n.ackedSeq = make(map[string]uint64, len(n.peers))
 	n.termCommitted = make(chan struct{})
+	// Check-quorum gives every peer a full window from the moment we win.
+	now := time.Now()
+	n.lastAck = make(map[string]time.Time, len(n.peers))
+	for _, p := range n.peers {
+		n.lastAck[p] = now
+	}
 
 	// A no-op in the new term lets entries from earlier terms commit
 	// without waiting for a client write (DESIGN.md, leader rule 5).
@@ -500,7 +606,9 @@ func (n *Node) sendAppend(peer string, args *AppendEntriesArgs, readSeq uint64) 
 		return
 	}
 	// The peer answered in our term, so it still accepts us as leader,
-	// whether or not its log matched. That is what confirms reads.
+	// whether or not its log matched. That is what confirms reads and
+	// keeps check-quorum satisfied.
+	n.lastAck[peer] = time.Now()
 	if readSeq > n.ackedSeq[peer] {
 		n.ackedSeq[peer] = readSeq
 		n.confirmReadsLocked()
@@ -612,6 +720,10 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) (*RequestVoteReply, erro
 		return nil, ErrStopped
 	}
 
+	if args.PreVote {
+		return n.preVoteReplyLocked(args), nil
+	}
+
 	if args.Term < n.currentTerm {
 		return &RequestVoteReply{Term: n.currentTerm}, nil
 	}
@@ -633,6 +745,28 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) (*RequestVoteReply, erro
 	}
 	n.resetElectionTimerLocked()
 	return &RequestVoteReply{Term: n.currentTerm, VoteGranted: true}, nil
+}
+
+// preVoteReplyLocked answers a pre-vote: would this node vote for the
+// candidate if it stood in args.Term? It changes no state at all: no
+// term, no vote, no timer. A pre-vote promises nothing, so nothing needs
+// to be durable.
+func (n *Node) preVoteReplyLocked(args *RequestVoteArgs) *RequestVoteReply {
+	no := &RequestVoteReply{Term: n.currentTerm}
+	switch {
+	case args.Term <= n.currentTerm:
+		// The candidate is behind; our term in the reply catches it up.
+		return no
+	case n.state == Leader:
+		return no
+	case time.Since(n.lastLeaderContact) < n.cfg.ElectionTimeoutMin:
+		// We heard from a leader moments ago. The candidate's trouble is
+		// its own link, not the leader.
+		return no
+	case !n.candidateLogUpToDateLocked(args.LastLogIndex, args.LastLogTerm):
+		return no
+	}
+	return &RequestVoteReply{Term: n.currentTerm, VoteGranted: true}
 }
 
 // HandleAppendEntries processes an AppendEntries call from a leader.
@@ -660,6 +794,8 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply
 	n.state = Follower
 	n.leaderID = args.LeaderID
 	n.resetElectionTimerLocked()
+	n.lastLeaderContact = time.Now()
+	n.preVoteRound++ // abandon any pre-vote in progress
 
 	// Consistency check: we must hold the entry just before the new ones.
 	if args.PrevLogIndex > n.lastLogIndexLocked() || n.log[args.PrevLogIndex].Term != args.PrevLogTerm {

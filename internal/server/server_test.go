@@ -18,6 +18,7 @@ type testCluster struct {
 	addrs map[string]string
 	dirs  map[string]string
 	wrap  func(id string, t raft.Transport) raft.Transport
+	tune  func(*raft.Config)
 
 	mu    sync.Mutex
 	nodes map[string]*Node
@@ -30,7 +31,14 @@ func startCluster(t testing.TB, size int) *testCluster {
 
 func startClusterWith(t testing.TB, size int, wrap func(string, raft.Transport) raft.Transport) *testCluster {
 	t.Helper()
-	c := &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}, wrap: wrap}
+	return startClusterTuned(t, size, wrap, nil)
+}
+
+// startClusterTuned is startClusterWith plus a hook that adjusts every
+// node's Raft config.
+func startClusterTuned(t testing.TB, size int, wrap func(string, raft.Transport) raft.Transport, tune func(*raft.Config)) *testCluster {
+	t.Helper()
+	c := &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}, wrap: wrap, tune: tune}
 	listeners := map[string]net.Listener{}
 	for i := range size {
 		id := fmt.Sprintf("n%d", i+1)
@@ -65,7 +73,7 @@ func (c *testCluster) ids() []string {
 
 func (c *testCluster) start(id string, lis net.Listener) {
 	c.t.Helper()
-	n, err := Start(Config{ID: id, Addrs: c.addrs, DataDir: c.dirs[id], Listener: lis, WrapTransport: c.wrap})
+	n, err := Start(Config{ID: id, Addrs: c.addrs, DataDir: c.dirs[id], Listener: lis, WrapTransport: c.wrap, TuneRaft: c.tune})
 	if err != nil {
 		c.t.Fatalf("start %s: %v", id, err)
 	}

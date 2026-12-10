@@ -30,6 +30,9 @@ type Config struct {
 	// WrapTransport, if set, wraps the peer transport. Tests use it to
 	// inject network partitions.
 	WrapTransport func(id string, t raft.Transport) raft.Transport
+	// TuneRaft, if set, adjusts the Raft config before the node is built.
+	// Tests use it to turn off check-quorum.
+	TuneRaft func(*raft.Config)
 }
 
 // Node is a running raftkv node.
@@ -66,7 +69,7 @@ func Start(cfg Config) (*Node, error) {
 	if cfg.WrapTransport != nil {
 		peerTransport = cfg.WrapTransport(cfg.ID, client)
 	}
-	rn, err := raft.NewNode(raft.Config{
+	rcfg := raft.Config{
 		ID:        cfg.ID,
 		Peers:     peers,
 		Transport: peerTransport,
@@ -74,7 +77,11 @@ func Start(cfg Config) (*Node, error) {
 		Log:       logStore,
 		Apply:     kvs.Apply,
 		Logf:      cfg.Logf,
-	})
+	}
+	if cfg.TuneRaft != nil {
+		cfg.TuneRaft(&rcfg)
+	}
+	rn, err := raft.NewNode(rcfg)
 	if err != nil {
 		logStore.Close()
 		return nil, err

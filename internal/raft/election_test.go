@@ -134,14 +134,18 @@ func TestLeaderInMinorityPartition(t *testing.T) {
 	if nextTerm <= oldTerm {
 		t.Fatalf("majority leader %s has term %d, want > %d", next, nextTerm, oldTerm)
 	}
-	// Without check-quorum the old leader may still believe it leads its
-	// old term, which is safe. What must not happen is a minority node
-	// leading a term at or above the majority's.
+	// No minority node may lead a term at or above the majority's.
 	for _, id := range minority {
 		if term, state, _ := c.node(id).Status(); state == Leader && term >= nextTerm {
 			t.Fatalf("minority node %s leads term %d, majority leads term %d", id, term, nextTerm)
 		}
 	}
+	// Check-quorum: having heard from only one peer, the old leader steps
+	// down rather than keep believing it leads.
+	waitFor(t, 3*DefaultElectionTimeoutMax, func() bool {
+		_, state, _ := c.node(old).Status()
+		return state != Leader
+	}, "old leader %s to step down in the minority", old)
 
 	c.heal()
 	c.checkOneLeader()
@@ -150,8 +154,9 @@ func TestLeaderInMinorityPartition(t *testing.T) {
 }
 
 // A three-way split leaves no side with a majority, so no new leader can be
-// elected anywhere. The old leader, alone on its side, may still believe it
-// leads its old term, but no node may lead any other term.
+// elected anywhere. Check-quorum makes the old leader, alone on its side,
+// step down; PreVote means no follower can even raise its term, since no
+// side can grant a majority of pre-votes.
 func TestNoLeaderWhenNoSideHasMajority(t *testing.T) {
 	c := newCluster(t, 5, 7)
 
@@ -162,19 +167,15 @@ func TestNoLeaderWhenNoSideHasMajority(t *testing.T) {
 
 	// Several election timeouts pass while the four followers keep trying.
 	time.Sleep(4 * DefaultElectionTimeoutMax)
-	// Cut off from the leader's heartbeats, every follower must have timed
-	// out and moved past the old term. Without this check the test would
-	// also pass if the split did nothing and the old leader just kept
-	// leading.
-	for _, id := range rest {
-		if got := c.term(id); got <= oldTerm {
-			t.Fatalf("follower %s is still in term %d; the split did not cut it off from leader %s", id, got, old)
-		}
-	}
+	// No leader anywhere. This also fails if the split did nothing, since
+	// the old leader would then still be leading.
 	for _, id := range c.ids {
 		term, state, _ := c.node(id).Status()
-		if state == Leader && (id != old || term != oldTerm) {
+		if state == Leader {
 			t.Fatalf("node %s leads term %d with no majority on its side", id, term)
+		}
+		if term != oldTerm {
+			t.Fatalf("node %s moved from term %d to %d; no pre-vote round should succeed", id, oldTerm, term)
 		}
 	}
 
