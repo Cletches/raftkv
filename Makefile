@@ -1,6 +1,7 @@
 .PHONY: test lint fuzz proto
 
-STATICCHECK_VERSION = v0.8.2
+# The newest staticcheck that supports the Go version in go.mod (1.24).
+STATICCHECK_VERSION = v0.6.1
 FUZZTIME ?= 30s
 
 test:
