@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -116,6 +118,10 @@ func TestSnapshotStoreRoundTrip(t *testing.T) {
 		{Index: 10, Term: 2, Data: []byte("state at 10")},
 		{Index: 25, Term: 3, Data: []byte("state at 25, replacing the first")},
 		{Index: 30, Term: 3}, // an empty state machine
+		{Index: 40, Term: 4, Data: []byte("with members"), Membership: raft.Membership{
+			{ID: "n1", Addr: "10.0.0.1:7000", Voter: true},
+			{ID: "n2", Addr: "10.0.0.2:7000"},
+		}},
 	} {
 		if err := s.SaveSnapshot(want); err != nil {
 			t.Fatal(err)
@@ -146,7 +152,7 @@ func TestSnapshotStoreDetectsCorruption(t *testing.T) {
 	}
 	for name, data := range map[string][]byte{
 		"index flipped": flip(good, 7),
-		"data flipped":  flip(good, snapHeader+2),
+		"data flipped":  flip(good, len(good)-6),
 		"truncated":     good[:len(good)-2],
 		"empty":         {},
 		"extra":         append(append([]byte(nil), good...), 0),
@@ -159,5 +165,30 @@ func TestSnapshotStoreDetectsCorruption(t *testing.T) {
 				t.Fatalf("LoadSnapshot() error = %v, want ErrCorrupt", err)
 			}
 		})
+	}
+}
+
+// A snapshot written before membership changes (format version 1, no
+// members field) still loads, with no membership.
+func TestSnapshotStoreReadsVersion1(t *testing.T) {
+	var buf []byte
+	buf = binary.LittleEndian.AppendUint32(buf, snapMagic)
+	buf = binary.LittleEndian.AppendUint16(buf, 1)
+	buf = binary.LittleEndian.AppendUint64(buf, 12)
+	buf = binary.LittleEndian.AppendUint64(buf, 3)
+	buf = binary.LittleEndian.AppendUint64(buf, 5)
+	buf = append(buf, "state"...)
+	buf = binary.LittleEndian.AppendUint32(buf, crc32.Checksum(buf, crcTable))
+	path := filepath.Join(t.TempDir(), "snap")
+	if err := os.WriteFile(path, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := NewFileSnapshotStore(path).LoadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := raft.Snapshot{Index: 12, Term: 3, Data: []byte("state")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LoadSnapshot() = %+v, want %+v", got, want)
 	}
 }

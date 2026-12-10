@@ -37,6 +37,8 @@ func FuzzDecodeState(f *testing.F) {
 func FuzzDecodeSnapshot(f *testing.F) {
 	f.Add(encodeSnapshot(raft.Snapshot{}))
 	f.Add(encodeSnapshot(raft.Snapshot{Index: 12, Term: 3, Data: []byte("state")}))
+	f.Add(encodeSnapshot(raft.Snapshot{Index: 12, Term: 3, Data: []byte("state"),
+		Membership: raft.Membership{{ID: "n1", Addr: "h:1", Voter: true}, {ID: "n2"}}}))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		snap, err := decodeSnapshot(data)
 		if err != nil {
@@ -45,8 +47,11 @@ func FuzzDecodeSnapshot(f *testing.F) {
 			}
 			return
 		}
-		if got := encodeSnapshot(snap); !bytes.Equal(got, data) {
-			t.Fatalf("decoded %+v, which re-encodes differently", snap)
+		// The bytes need not re-encode identically (an old version-1 file
+		// is rewritten as version 2), but what they mean must survive.
+		again, err := decodeSnapshot(encodeSnapshot(snap))
+		if err != nil || !reflect.DeepEqual(again, snap) {
+			t.Fatalf("decoded %+v, which round-trips to %+v, %v", snap, again, err)
 		}
 	})
 }

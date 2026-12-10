@@ -13,6 +13,49 @@ service KV {
   rpc Delete(DeleteRequest) returns (DeleteResponse);
 }
 
+// Cluster changes and reports the cluster's membership. Only the leader
+// serves it; other nodes answer with not_leader, as in KV. Changes go one
+// server at a time; see DESIGN.md, Membership changes.
+service Cluster {
+  // Adds a server as a voting member, once it has caught up with the log.
+  // Start the new server with -join first. Retrying is safe.
+  rpc AddServer(AddServerRequest) returns (AddServerResponse);
+  // Removes a server. Retrying is safe. Stop the server afterwards.
+  rpc RemoveServer(RemoveServerRequest) returns (RemoveServerResponse);
+  // Lists the members in the leader's latest configuration.
+  rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
+}
+
+message AddServerRequest {
+  string id = 1;
+  string address = 2;
+}
+
+message AddServerResponse {
+  ResponseHeader header = 1;
+}
+
+message RemoveServerRequest {
+  string id = 1;
+}
+
+message RemoveServerResponse {
+  ResponseHeader header = 1;
+}
+
+message ListMembersRequest {}
+
+message ListMembersResponse {
+  ResponseHeader header = 1;
+  repeated Member members = 2;
+}
+
+message Member {
+  string id = 1;
+  string address = 2;
+  bool voter = 3;
+}
+
 // Every request carries the client's ID and a sequence number that goes up
 // by one per operation. A retried request reuses its sequence number, so the
 // state machine can return the first result instead of applying it twice.
@@ -24,6 +67,9 @@ message RequestHeader {
 message ResponseHeader {
   bool not_leader = 1;
   string leader_id = 2; // empty if unknown
+  // The leader's address, when known, so a client can reach a leader that
+  // isn't in its list of nodes (one added since the client started).
+  string leader_address = 3;
 }
 
 message PutRequest {

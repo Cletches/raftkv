@@ -21,6 +21,55 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type EntryType int32
+
+const (
+	EntryType_ENTRY_TYPE_NORMAL EntryType = 0
+	// A cluster configuration, encoded by raft.EncodeMembership. Nodes from
+	// before v1.4 don't know this field and would apply it as a command, so
+	// upgrade every node before changing membership.
+	EntryType_ENTRY_TYPE_CONFIG EntryType = 1
+)
+
+// Enum value maps for EntryType.
+var (
+	EntryType_name = map[int32]string{
+		0: "ENTRY_TYPE_NORMAL",
+		1: "ENTRY_TYPE_CONFIG",
+	}
+	EntryType_value = map[string]int32{
+		"ENTRY_TYPE_NORMAL": 0,
+		"ENTRY_TYPE_CONFIG": 1,
+	}
+)
+
+func (x EntryType) Enum() *EntryType {
+	p := new(EntryType)
+	*p = x
+	return p
+}
+
+func (x EntryType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (EntryType) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_raft_v1_raft_proto_enumTypes[0].Descriptor()
+}
+
+func (EntryType) Type() protoreflect.EnumType {
+	return &file_proto_raft_v1_raft_proto_enumTypes[0]
+}
+
+func (x EntryType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use EntryType.Descriptor instead.
+func (EntryType) EnumDescriptor() ([]byte, []int) {
+	return file_proto_raft_v1_raft_proto_rawDescGZIP(), []int{0}
+}
+
 type RequestVoteRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	Term         uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
@@ -157,6 +206,7 @@ type LogEntry struct {
 	Index         uint64                 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
 	Term          uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
 	Command       []byte                 `protobuf:"bytes,3,opt,name=command,proto3" json:"command,omitempty"`
+	Type          EntryType              `protobuf:"varint,4,opt,name=type,proto3,enum=raft.v1.EntryType" json:"type,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -210,6 +260,13 @@ func (x *LogEntry) GetCommand() []byte {
 		return x.Command
 	}
 	return nil
+}
+
+func (x *LogEntry) GetType() EntryType {
+	if x != nil {
+		return x.Type
+	}
+	return EntryType_ENTRY_TYPE_NORMAL
 }
 
 type AppendEntriesRequest struct {
@@ -355,8 +412,11 @@ type InstallSnapshotRequest struct {
 	LastIncludedIndex uint64                 `protobuf:"varint,3,opt,name=last_included_index,json=lastIncludedIndex,proto3" json:"last_included_index,omitempty"`
 	LastIncludedTerm  uint64                 `protobuf:"varint,4,opt,name=last_included_term,json=lastIncludedTerm,proto3" json:"last_included_term,omitempty"`
 	Data              []byte                 `protobuf:"bytes,5,opt,name=data,proto3" json:"data,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// The configuration as of last_included_index, encoded by
+	// raft.EncodeMembership. Empty from a leader older than v1.4.
+	Membership    []byte `protobuf:"bytes,6,opt,name=membership,proto3" json:"membership,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *InstallSnapshotRequest) Reset() {
@@ -424,6 +484,13 @@ func (x *InstallSnapshotRequest) GetData() []byte {
 	return nil
 }
 
+func (x *InstallSnapshotRequest) GetMembership() []byte {
+	if x != nil {
+		return x.Membership
+	}
+	return nil
+}
+
 type InstallSnapshotResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Term          uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
@@ -481,11 +548,12 @@ const file_proto_raft_v1_raft_proto_rawDesc = "" +
 	"\bpre_vote\x18\x05 \x01(\bR\apreVote\"L\n" +
 	"\x13RequestVoteResponse\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12!\n" +
-	"\fvote_granted\x18\x02 \x01(\bR\vvoteGranted\"N\n" +
+	"\fvote_granted\x18\x02 \x01(\bR\vvoteGranted\"v\n" +
 	"\bLogEntry\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x18\n" +
-	"\acommand\x18\x03 \x01(\fR\acommand\"\xe3\x01\n" +
+	"\acommand\x18\x03 \x01(\fR\acommand\x12&\n" +
+	"\x04type\x18\x04 \x01(\x0e2\x12.raft.v1.EntryTypeR\x04type\"\xe3\x01\n" +
 	"\x14AppendEntriesRequest\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12$\n" +
@@ -495,15 +563,21 @@ const file_proto_raft_v1_raft_proto_rawDesc = "" +
 	"\rleader_commit\x18\x06 \x01(\x04R\fleaderCommit\"E\n" +
 	"\x15AppendEntriesResponse\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x18\n" +
-	"\asuccess\x18\x02 \x01(\bR\asuccess\"\xbb\x01\n" +
+	"\asuccess\x18\x02 \x01(\bR\asuccess\"\xdb\x01\n" +
 	"\x16InstallSnapshotRequest\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12.\n" +
 	"\x13last_included_index\x18\x03 \x01(\x04R\x11lastIncludedIndex\x12,\n" +
 	"\x12last_included_term\x18\x04 \x01(\x04R\x10lastIncludedTerm\x12\x12\n" +
-	"\x04data\x18\x05 \x01(\fR\x04data\"-\n" +
+	"\x04data\x18\x05 \x01(\fR\x04data\x12\x1e\n" +
+	"\n" +
+	"membership\x18\x06 \x01(\fR\n" +
+	"membership\"-\n" +
 	"\x17InstallSnapshotResponse\x12\x12\n" +
-	"\x04term\x18\x01 \x01(\x04R\x04term2\xf6\x01\n" +
+	"\x04term\x18\x01 \x01(\x04R\x04term*9\n" +
+	"\tEntryType\x12\x15\n" +
+	"\x11ENTRY_TYPE_NORMAL\x10\x00\x12\x15\n" +
+	"\x11ENTRY_TYPE_CONFIG\x10\x012\xf6\x01\n" +
 	"\x04Raft\x12H\n" +
 	"\vRequestVote\x12\x1b.raft.v1.RequestVoteRequest\x1a\x1c.raft.v1.RequestVoteResponse\x12N\n" +
 	"\rAppendEntries\x12\x1d.raft.v1.AppendEntriesRequest\x1a\x1e.raft.v1.AppendEntriesResponse\x12T\n" +
@@ -521,29 +595,32 @@ func file_proto_raft_v1_raft_proto_rawDescGZIP() []byte {
 	return file_proto_raft_v1_raft_proto_rawDescData
 }
 
+var file_proto_raft_v1_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_proto_raft_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_proto_raft_v1_raft_proto_goTypes = []any{
-	(*RequestVoteRequest)(nil),      // 0: raft.v1.RequestVoteRequest
-	(*RequestVoteResponse)(nil),     // 1: raft.v1.RequestVoteResponse
-	(*LogEntry)(nil),                // 2: raft.v1.LogEntry
-	(*AppendEntriesRequest)(nil),    // 3: raft.v1.AppendEntriesRequest
-	(*AppendEntriesResponse)(nil),   // 4: raft.v1.AppendEntriesResponse
-	(*InstallSnapshotRequest)(nil),  // 5: raft.v1.InstallSnapshotRequest
-	(*InstallSnapshotResponse)(nil), // 6: raft.v1.InstallSnapshotResponse
+	(EntryType)(0),                  // 0: raft.v1.EntryType
+	(*RequestVoteRequest)(nil),      // 1: raft.v1.RequestVoteRequest
+	(*RequestVoteResponse)(nil),     // 2: raft.v1.RequestVoteResponse
+	(*LogEntry)(nil),                // 3: raft.v1.LogEntry
+	(*AppendEntriesRequest)(nil),    // 4: raft.v1.AppendEntriesRequest
+	(*AppendEntriesResponse)(nil),   // 5: raft.v1.AppendEntriesResponse
+	(*InstallSnapshotRequest)(nil),  // 6: raft.v1.InstallSnapshotRequest
+	(*InstallSnapshotResponse)(nil), // 7: raft.v1.InstallSnapshotResponse
 }
 var file_proto_raft_v1_raft_proto_depIdxs = []int32{
-	2, // 0: raft.v1.AppendEntriesRequest.entries:type_name -> raft.v1.LogEntry
-	0, // 1: raft.v1.Raft.RequestVote:input_type -> raft.v1.RequestVoteRequest
-	3, // 2: raft.v1.Raft.AppendEntries:input_type -> raft.v1.AppendEntriesRequest
-	5, // 3: raft.v1.Raft.InstallSnapshot:input_type -> raft.v1.InstallSnapshotRequest
-	1, // 4: raft.v1.Raft.RequestVote:output_type -> raft.v1.RequestVoteResponse
-	4, // 5: raft.v1.Raft.AppendEntries:output_type -> raft.v1.AppendEntriesResponse
-	6, // 6: raft.v1.Raft.InstallSnapshot:output_type -> raft.v1.InstallSnapshotResponse
-	4, // [4:7] is the sub-list for method output_type
-	1, // [1:4] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	0, // 0: raft.v1.LogEntry.type:type_name -> raft.v1.EntryType
+	3, // 1: raft.v1.AppendEntriesRequest.entries:type_name -> raft.v1.LogEntry
+	1, // 2: raft.v1.Raft.RequestVote:input_type -> raft.v1.RequestVoteRequest
+	4, // 3: raft.v1.Raft.AppendEntries:input_type -> raft.v1.AppendEntriesRequest
+	6, // 4: raft.v1.Raft.InstallSnapshot:input_type -> raft.v1.InstallSnapshotRequest
+	2, // 5: raft.v1.Raft.RequestVote:output_type -> raft.v1.RequestVoteResponse
+	5, // 6: raft.v1.Raft.AppendEntries:output_type -> raft.v1.AppendEntriesResponse
+	7, // 7: raft.v1.Raft.InstallSnapshot:output_type -> raft.v1.InstallSnapshotResponse
+	5, // [5:8] is the sub-list for method output_type
+	2, // [2:5] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_proto_raft_v1_raft_proto_init() }
@@ -556,13 +633,14 @@ func file_proto_raft_v1_raft_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_raft_v1_raft_proto_rawDesc), len(file_proto_raft_v1_raft_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_proto_raft_v1_raft_proto_goTypes,
 		DependencyIndexes: file_proto_raft_v1_raft_proto_depIdxs,
+		EnumInfos:         file_proto_raft_v1_raft_proto_enumTypes,
 		MessageInfos:      file_proto_raft_v1_raft_proto_msgTypes,
 	}.Build()
 	File_proto_raft_v1_raft_proto = out.File

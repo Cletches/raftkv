@@ -1,6 +1,6 @@
 # raftkv v1 design
 
-Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote, check-quorum, and snapshots came after v1.0.0 and are described in their own sections.
+Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote, check-quorum, snapshots, and membership changes came after v1.0.0 and are described in their own sections.
 
 ## Goals and non-goals
 
@@ -18,7 +18,7 @@ v1 is a 5-node Raft cluster in Go that elects a leader, replicates a log to ever
 
 **Out of scope for v1**
 
-- Cluster membership changes (the peer list is fixed at startup)
+- Cluster membership changes (added after v1.3.0; see Membership changes)
 - Lease-based reads (ReadIndex reads were added after v1.0.0; see Reads)
 - Multi-Raft, sharding, auth, TLS
 
@@ -49,7 +49,7 @@ Each node is one Go binary with five parts. Only `internal/raft` knows the proto
      4 other nodes (5-node cluster, over gRPC)
 ```
 
-A client request enters the API server, which proposes it to the Raft core. The core persists to storage, replicates through the transport to the peers, and applies committed entries to the KV map. Nodes talk over gRPC, with the RPCs defined in one proto file. The cluster is 5 nodes, and the peer list is static and comes from a config file at startup.
+A client request enters the API server, which proposes it to the Raft core. The core persists to storage, replicates through the transport to the peers, and applies committed entries to the KV map. Nodes talk over gRPC, with the RPCs defined in one proto file. The cluster starts as the 5 nodes in a config file; servers can be added and removed later (see Membership changes).
 
 ## Leader election
 
@@ -137,9 +137,10 @@ Snapshots (see Snapshots) follow the same four rules.
 `currentTerm`, `votedFor`, and the log hit disk with fsync before the node answers any RPC that depends on them. Without the fsync, a crash after replying loses a vote or an acknowledged entry, and two leaders or a lost commit become possible.
 
 - **State file:** `currentTerm` and `votedFor`, written to a temp file, fsynced, renamed over the old file, then the directory is fsynced.
-- **Log:** an append-only file of length-prefixed records, each with a CRC32. Truncation after a conflict rewrites the tail and fsyncs.
-- **Snapshot file:** the latest snapshot (see Snapshots), replaced the same way as the state file and checked with a CRC32.
+- **Log:** an append-only file of length-prefixed records, each with a CRC32. Truncation after a conflict rewrites the tail and fsyncs. The top bit of a record's term field marks a configuration entry (see Membership changes); logs from before that existed never set it.
+- **Snapshot file:** the latest snapshot (see Snapshots), with the cluster configuration as of its index, replaced the same way as the state file and checked with a CRC32.
 - **Restart:** load the state file and the snapshot, then the log, stopping at the first record with a bad CRC (a torn write). Restore the KV store from the snapshot and start as a follower with `commitIndex` at the snapshot's index (0 with none). The entries after it are re-applied as the leader re-commits them.
+- **Configuration:** never stored on its own. It is the latest configuration entry in the log, else the snapshot's, else the founding members from the config file.
 - **Not persisted:** `commitIndex`, `lastApplied`, `nextIndex`, and `matchIndex`. The KV map is persisted only inside snapshots; everything after the latest snapshot is rebuilt from the log.
 
 ## Snapshots and log compaction
@@ -176,6 +177,38 @@ A reply in the leader's term counts like an AppendEntries reply: it confirms rea
 - Saving a snapshot and compacting happen while holding the node's lock, so a large snapshot briefly delays heartbeats and RPC handling. Doing it outside the lock would let an older local snapshot overwrite a newer one installed from the leader.
 - **Upgrading.** Nodes from v1.2 and earlier don't implement InstallSnapshot. Logs from earlier versions load unchanged, but a v1.2 follower that falls behind a v1.3 leader's snapshot can't catch up until it is upgraded. Upgrade every node before the logs reach the snapshot threshold.
 
+## Membership changes
+
+Servers are added and removed one at a time while the cluster keeps serving (Raft thesis, chapter 4). With a single server added or removed, any majority of the old configuration and any majority of the new one share at least one server, so two leaders can't be elected in one term by different majorities. The cluster can therefore switch straight from one configuration to the next, without the joint-consensus phase that changing several servers at once would need.
+
+**Configurations.** A configuration lists every member's ID, address, and whether it votes. A new cluster starts from the founding members in the cluster file (`Config.Peers`); that starting configuration is never written anywhere, because every founding node derives the same one from the same file. Every later configuration is a log entry of its own type, holding the whole member list, and a snapshot records the configuration as of its index.
+
+**Rules.**
+
+1. A node uses the latest configuration in its log, committed or not, from the moment the entry is appended. If the entry is overwritten by a new leader, the node goes back to the configuration before it.
+2. Majorities count only the voting members of that configuration. That covers votes, commits, read confirmation, and check-quorum. A node that is not a voter in its own configuration never starts an election.
+3. The leader replicates to every member, voter or not.
+4. The leader starts a change only after the previous one has committed. A second change while one is pending fails with `ErrChangeInProgress`.
+5. The leader starts a change only after an entry from its own term has committed. This fixes a bug in the single-server algorithm as first published (Ongaro, raft-dev mailing list, 2015). A new leader can hold an uncommitted configuration from an earlier term. If it built a change on top of that one, and a later leader overwrote the earlier entry, two configurations could exist that differ by two servers, with majorities that don't overlap. Once an entry of the leader's term has committed, every entry before it has committed too, so no earlier configuration can still be overwritten. The no-op every new leader appends makes this wait one round trip.
+
+**Adding a server.**
+
+1. Start it with `-join`. It has no configuration, so it never campaigns; it waits for a leader to contact it.
+2. `AddServer` on the leader appends a configuration with the new server as a non-voter. The leader starts replicating to it from the oldest entry it still has, so an empty server is sent the snapshot after one failed consistency check, instead of the leader backing up one entry at a time from the end.
+3. The leader waits for it to catch up, in rounds (thesis, section 4.2.1). Each round waits until the server holds every entry the leader had when the round began. A round that takes less than the minimum election timeout (150 ms) shows the server is close behind. After 10 slower rounds `AddServer` gives up with `ErrNotCaughtUp`, and the server stays a non-voter. Calling `AddServer` again resumes; `RemoveServer` takes it out.
+4. A second configuration makes it a voter.
+
+The non-voter step matters for availability. Adding an empty server straight away as a voter to a 3-node cluster makes 4 voters with a majority of 3. Until the new one catches up it can't help commit, so one more failure would stop all writes.
+
+**Removing a server.** `RemoveServer` appends a configuration without it. The leader stops replicating to it at once, so it is never told. When its election timer fires, PreVote keeps it from disrupting anyone: the remaining members have heard from the leader within the election timeout and refuse to vote. With PreVote off it could force elections, so stop a removed server once `RemoveServer` returns.
+
+A leader may remove itself. Until the change commits it keeps leading but doesn't count itself toward majorities (thesis, section 4.2.2). Once the change commits, it steps down, and the others elect a new leader after an election timeout. There is no leadership transfer to shorten that gap.
+
+**Addresses.** A configuration carries each member's address, so a server added later learns where everyone is from the configuration that added it. The node passes each new configuration to its transport (`Config.MembershipChanged`). Clients learn too: a "not leader" answer carries the leader's address as well as its ID, so a client can follow a redirect to a node that isn't in its own list.
+
+**Operating it.** The `Cluster` gRPC service (`AddServer`, `RemoveServer`, `ListMembers`) is served by the leader, with the same "not leader" redirects as the KV service. `kvctl add-server`, `remove-server` and `members` call it. Both changes are safe to retry: adding a server that is already a voter at that address, or removing one that is not a member, succeeds without changing anything.
+
+**Upgrading.** Nodes from v1.3 and earlier don't know configuration entries. Upgrade every node before the first change. Once a node has written a configuration entry or a snapshot in the new format, it can't be downgraded: older versions refuse the log (the marked term looks like a term from the future) and the snapshot file (an unknown version).
 
 ## KV store and client API
 
@@ -187,7 +220,7 @@ Writes go through the Raft log. Reads use ReadIndex (see Reads below), which kee
 | `Get` | key, clientId, seq | value or not-found, or not-leader |
 | `Delete` | key, clientId, seq | ok, or not-leader |
 
-- **Leader discovery:** a client tries any node. A follower answers "not leader" with the leader's id when it knows it. The client retries there, or another node after a timeout.
+- **Leader discovery:** a client tries any node. A follower answers "not leader" with the leader's id and address when it knows them. The client retries there, or another node after a timeout.
 - **Exactly-once writes:** the state machine keeps the last `seq` and result per `clientId`. A retried request with a `seq` it has already applied returns the stored result instead of applying twice. Reads don't need this: answering one twice changes nothing.
 - **Waiting:** the leader appends the command, then waits for that index to be applied. If leadership is lost first, it returns "not leader" rather than a guess.
 - **Never:** return success for a write that isn't committed, or serve a `Get` from a node's local map before ReadIndex has confirmed it.
@@ -264,10 +297,11 @@ Decided 2026-12-03:
 | --- | --- |
 | Transport | gRPC, with the RPCs in one proto file |
 | Log storage | Hand-written append-only file with CRC32 records |
-| Cluster size | Fixed at 5 nodes, which tolerates 2 failures |
+| Cluster size | Starts at 5 nodes, which tolerates 2 failures; changeable since membership changes |
 | Reads | Through the log in v1.0.0; ReadIndex since (see Reads) |
 | Disruptive elections | PreVote and check-quorum, both on by default (added after v1.1.0) |
 | Log growth | Snapshots every 8192 applied entries, sent whole in one InstallSnapshot RPC (added after v1.2.0) |
+| Membership | One server at a time; new servers join as non-voters and become voters once caught up (added after v1.3.0) |
 | Demo | `docker compose` with 5 nodes and a kill-the-leader script |
 | Old code | Start fully clean, reuse nothing |
 | Module path | `github.com/Cletches/raftkv` |
