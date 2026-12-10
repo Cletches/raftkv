@@ -56,6 +56,15 @@ type Server struct {
 	// SessionTTL is how long a session may sit idle before this node, when
 	// it leads, expires it. Zero or less turns expiry off.
 	SessionTTL time.Duration
+	// Version is the node version this node reports (DESIGN.md, Cluster
+	// version). NewServer sets it to NodeVersion; tests lower it to stand
+	// in for an older binary.
+	Version uint32
+	// VersionOf asks the node at an address for its node version.
+	// NewServer sets it to a GetVersion call over gRPC.
+	VersionOf func(ctx context.Context, addr string) (uint32, error)
+
+	gate versionGate
 
 	mu sync.Mutex
 	// lastSweep is when this node last proposed an expiry cutoff.
@@ -74,6 +83,8 @@ func NewServer() *Server {
 	return &Server{
 		ApplyTimeout: DefaultApplyTimeout,
 		SessionTTL:   DefaultSessionTTL,
+		Version:      NodeVersion,
+		VersionOf:    probeVersion,
 		sm:           NewStateMachine(),
 		waiters:      map[uint64]*waiter{},
 		appliedCh:    make(chan struct{}),
@@ -217,7 +228,22 @@ func writeCommand(h *kvv1.RequestHeader, op kvv1.Command_Op) (*kvv1.Command, err
 }
 
 // RegisterClient implements kvv1.KVServer.
+//
+// Sessions need every member to dedupe session writes, so the cluster
+// version must allow them first. If it doesn't, the request fails with
+// FailedPrecondition and the client keeps using its client ID.
 func (s *Server) RegisterClient(ctx context.Context, _ *kvv1.RegisterClientRequest) (*kvv1.RegisterClientResponse, error) {
+	switch err := s.ensureVersion(ctx, versionSessions); {
+	case errors.Is(err, raft.ErrNotLeader):
+		s.mu.Lock()
+		n := s.node
+		s.mu.Unlock()
+		return &kvv1.RegisterClientResponse{Header: notLeader(n)}, nil
+	case errors.Is(err, ErrVersionTooOld), errors.Is(err, ErrVersionUnknown):
+		return nil, status.Error(codes.FailedPrecondition, "kv: sessions not enabled yet: "+err.Error())
+	case err != nil:
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
 	r, h, err := s.submit(ctx, &kvv1.Command{Op: kvv1.Command_OP_REGISTER})
 	if err != nil {
 		return nil, err

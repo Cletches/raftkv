@@ -51,6 +51,9 @@ type Config struct {
 	// TuneRaft, if set, adjusts the Raft config before the node is built.
 	// Tests use it to turn off check-quorum.
 	TuneRaft func(*raft.Config)
+	// TuneKV, if set, adjusts the KV server before it serves. Tests use it
+	// to make a node report an older version.
+	TuneKV func(*kv.Server)
 }
 
 // Node is a running raftkv node.
@@ -95,6 +98,9 @@ func Start(cfg Config) (*Node, error) {
 	kvs := kv.NewServer()
 	if cfg.SessionTTL != 0 {
 		kvs.SessionTTL = cfg.SessionTTL
+	}
+	if cfg.TuneKV != nil {
+		cfg.TuneKV(kvs)
 	}
 	client := transport.NewClient(peerAddrs)
 	var peerTransport raft.Transport = client

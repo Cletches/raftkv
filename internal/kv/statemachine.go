@@ -44,6 +44,9 @@ type StateMachine struct {
 	// registered are keyed by session ID, the index of the OP_REGISTER
 	// entry that opened them. A command for an unknown ID is rejected.
 	registered map[uint64]session
+	// version is the cluster version (DESIGN.md, Cluster version). It only
+	// goes up.
+	version uint32
 }
 
 // NewStateMachine returns an empty state machine.
@@ -57,6 +60,7 @@ func NewStateMachine() *StateMachine {
 //   - If the command carries expire_before_ms, sessions last used before
 //     then are dropped first.
 //   - OP_REGISTER opens a session whose ID is index.
+//   - OP_SET_VERSION raises the cluster version; it never lowers it.
 //   - A write for a registered session the state machine doesn't have is
 //     rejected (SessionExpired). It may be a retry of a write that was
 //     applied before the session expired, so applying it could apply it
@@ -72,6 +76,10 @@ func (s *StateMachine) Apply(index uint64, cmd *kvv1.Command) Result {
 	if cmd.GetOp() == kvv1.Command_OP_REGISTER {
 		s.registered[index] = session{lastUsed: now}
 		return Result{SessionID: index}
+	}
+	if cmd.GetOp() == kvv1.Command_OP_SET_VERSION {
+		s.version = max(s.version, cmd.GetClusterVersion())
+		return Result{}
 	}
 
 	var last session
@@ -133,6 +141,9 @@ func (s *StateMachine) expire(before int64) {
 	}
 }
 
+// Version reports the cluster version.
+func (s *StateMachine) Version() uint32 { return s.version }
+
 // Sessions reports how many sessions the dedupe table holds.
 func (s *StateMachine) Sessions() int { return len(s.sessions) + len(s.registered) }
 
@@ -147,9 +158,10 @@ func (s *StateMachine) Get(key string) Result {
 // Snapshot encodes the whole state machine, dedupe table included.
 func (s *StateMachine) Snapshot() ([]byte, error) {
 	snap := &kvv1.StateSnapshot{
-		Data:       s.data,
-		Sessions:   make(map[string]*kvv1.Session, len(s.sessions)),
-		Registered: make(map[uint64]*kvv1.Session, len(s.registered)),
+		Data:           s.data,
+		Sessions:       make(map[string]*kvv1.Session, len(s.sessions)),
+		Registered:     make(map[uint64]*kvv1.Session, len(s.registered)),
+		ClusterVersion: s.version,
 	}
 	for id, sess := range s.sessions {
 		snap.Sessions[id] = sess.toProto()
@@ -181,6 +193,7 @@ func RestoreStateMachine(b []byte) (*StateMachine, error) {
 	for id, sess := range snap.GetRegistered() {
 		s.registered[id] = sessionFromProto(sess)
 	}
+	s.version = snap.GetClusterVersion()
 	return s, nil
 }
 

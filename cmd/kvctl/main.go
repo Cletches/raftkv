@@ -21,7 +21,6 @@ import (
 
 	"github.com/Cletches/raftkv/internal/config"
 	"github.com/Cletches/raftkv/internal/kv"
-	"github.com/Cletches/raftkv/internal/raft"
 )
 
 func main() {
@@ -71,14 +70,21 @@ func main() {
 			fmt.Println("OK")
 		}
 	case args[0] == "members" && len(args) == 1:
-		var m raft.Membership
-		m, err = cl.Members(ctx)
-		for _, x := range m {
+		var info kv.ClusterInfo
+		info, err = cl.ClusterInfo(ctx)
+		for _, x := range info.Members {
 			role := "voter"
 			if !x.Voter {
 				role = "non-voter"
 			}
-			fmt.Printf("%s\t%s\t%s\n", x.ID, x.Addr, role)
+			version := "version ?" // didn't answer
+			if x.VersionKnown {
+				version = fmt.Sprintf("version %d", x.Version)
+			}
+			fmt.Printf("%s\t%s\t%s\t%s\n", x.ID, x.Addr, role, version)
+		}
+		if err == nil {
+			fmt.Printf("cluster version %d\n", info.Version)
 		}
 	case args[0] == "add-server" && len(args) == 3:
 		err = cl.AddServer(ctx, args[1], args[2])
