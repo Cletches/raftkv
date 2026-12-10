@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"net"
 	"path/filepath"
 	"reflect"
@@ -17,13 +18,61 @@ import (
 func TestAppendArgsRoundTrip(t *testing.T) {
 	in := &raft.AppendEntriesArgs{
 		Term: 7, LeaderID: "c", PrevLogIndex: 3, PrevLogTerm: 6, LeaderCommit: 2,
-		Entries: []raft.LogEntry{{Index: 4, Term: 7, Command: []byte("put x 1")}, {Index: 5, Term: 7}},
+		Entries: []raft.LogEntry{
+			{Index: 4, Term: 7, Command: []byte("put x 1")},
+			{Index: 5, Term: 7},
+			{Index: 6, Term: 7, Type: raft.EntryConfig, Command: raft.EncodeMembership(raft.Membership{{ID: "a", Voter: true}})},
+		},
 	}
 	out := appendArgsFromProto(appendArgsToProto(in))
 	// proto3 turns an empty byte slice into nil; normalise before comparing.
 	in.Entries[1].Command = nil
 	if !reflect.DeepEqual(in, out) {
 		t.Fatalf("round trip changed the args:\n in: %+v\nout: %+v", in, out)
+	}
+}
+
+// snapshotCatcher records the InstallSnapshot it is sent.
+type snapshotCatcher struct {
+	got chan *raft.InstallSnapshotArgs
+}
+
+func (h *snapshotCatcher) HandleRequestVote(*raft.RequestVoteArgs) (*raft.RequestVoteReply, error) {
+	return nil, nil
+}
+func (h *snapshotCatcher) HandleAppendEntries(*raft.AppendEntriesArgs) (*raft.AppendEntriesReply, error) {
+	return nil, nil
+}
+func (h *snapshotCatcher) HandleInstallSnapshot(a *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error) {
+	h.got <- a
+	return &raft.InstallSnapshotReply{Term: a.Term}, nil
+}
+
+// A snapshot's membership crosses the wire with it, and a client learns a
+// peer's address from SetMembers.
+func TestInstallSnapshotCarriesMembership(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &snapshotCatcher{got: make(chan *raft.InstallSnapshotArgs, 1)}
+	g := grpc.NewServer(ServerOptions()...)
+	NewServer(h).Register(g)
+	go g.Serve(lis)
+	defer g.Stop()
+
+	c := NewClient(nil) // knows no one yet
+	defer c.Close()
+	members := raft.Membership{{ID: "a", Addr: "10.0.0.1:1", Voter: true}, {ID: "b", Addr: lis.Addr().String()}}
+	c.SetMembers(members)
+	in := &raft.InstallSnapshotArgs{Term: 3, LeaderID: "a", Snapshot: raft.Snapshot{Index: 9, Term: 2, Membership: members, Data: []byte("state")}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.InstallSnapshot(ctx, "b", in); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-h.got; !reflect.DeepEqual(got, in) {
+		t.Fatalf("server got %+v, want %+v", got, in)
 	}
 }
 

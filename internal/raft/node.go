@@ -20,8 +20,10 @@ const tickInterval = 10 * time.Millisecond
 // apply loop. Client handling and the KV state machine sit on top of it
 // (see DESIGN.md).
 type Node struct {
-	cfg   Config
-	peers []string // every other node's ID
+	cfg Config
+	// peers is every other member, voter or not: the nodes a leader
+	// replicates to. It follows members.
+	peers []string
 
 	mu sync.Mutex
 
@@ -35,6 +37,16 @@ type Node struct {
 	// snapshot). The entry at index i is log[i-log[0].Index]; use
 	// entryLocked and termAtLocked rather than indexing directly.
 	log []LogEntry
+
+	// Membership (DESIGN.md, Membership changes). members is the latest
+	// configuration in the log, committed or not; it takes effect as soon
+	// as it is appended. membersIndex is the index of the entry it came
+	// from, or log[0].Index if it came from the snapshot or Config.Peers.
+	// snapMembers is the configuration as of log[0]: the snapshot's, or
+	// the starting one from Config.Peers.
+	members      Membership
+	membersIndex uint64
+	snapMembers  Membership
 
 	// Volatile state.
 	state       State
@@ -131,6 +143,13 @@ func NewNode(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, e := range keep {
+		if e.Type == EntryConfig {
+			if _, err := DecodeMembership(e.Command); err != nil {
+				return nil, fmt.Errorf("raft: log entry %d: %w", e.Index, err)
+			}
+		}
+	}
 	// Bring the log on disk in line, in case a crash came between saving
 	// a snapshot and compacting the log. Compact also tells a store whose
 	// log is empty where the next entry goes.
@@ -150,6 +169,10 @@ func NewNode(cfg Config) (*Node, error) {
 	log := make([]LogEntry, 1, len(keep)+1)
 	log[0] = LogEntry{Index: snap.Index, Term: snap.Term}
 	log = append(log, keep...)
+	snapMembers := snap.Membership
+	if len(snapMembers) == 0 {
+		snapMembers = startingMembership(c)
+	}
 	n := &Node{
 		cfg:         c,
 		currentTerm: term,
@@ -162,15 +185,23 @@ func NewNode(cfg Config) (*Node, error) {
 		rng:         rand.New(rand.NewSource(c.Seed)),
 		applyCh:     make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
+		snapMembers: snapMembers,
 	}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
-	for _, p := range c.Peers {
-		if p != c.ID {
-			n.peers = append(n.peers, p)
-		}
-	}
+	n.members, n.membersIndex = n.membershipAtLocked(n.lastLogIndexLocked())
+	n.membersChangedLocked()
 	n.resetElectionTimerLocked()
 	return n, nil
+}
+
+// startingMembership is the configuration Config.Peers describes: every
+// peer a voter.
+func startingMembership(c Config) Membership {
+	var m Membership
+	for _, id := range c.Peers {
+		m = m.with(Member{ID: id, Addr: c.PeerAddrs[id], Voter: true})
+	}
+	return m
 }
 
 // reconcileLog checks the stored log against the stored snapshot and
@@ -309,28 +340,9 @@ type pendingRead struct {
 // first, ErrStopped after Stop, or the context's error.
 func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 	n.mu.Lock()
-	for {
-		if n.stopped {
-			n.mu.Unlock()
-			return 0, ErrStopped
-		}
-		if n.state != Leader {
-			n.mu.Unlock()
-			return 0, ErrNotLeader
-		}
-		if n.termAtLocked(n.commitIndex) == n.currentTerm {
-			break
-		}
-		// Newly elected: wait for the no-op (or any entry of this term)
-		// to commit, then check again.
-		wait := n.termCommitted
+	if err := n.waitTermCommitLocked(ctx); err != nil {
 		n.mu.Unlock()
-		select {
-		case <-wait:
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		}
-		n.mu.Lock()
+		return 0, err
 	}
 
 	n.readSeq++
@@ -358,6 +370,36 @@ func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 	}
 }
 
+// waitTermCommitLocked returns once this leader has committed an entry
+// from its own term; until then its commitIndex may not cover everything
+// earlier leaders committed. It releases the lock while it waits and
+// returns with it held. It fails with ErrNotLeader if the node stops
+// leading, ErrStopped after Stop, or the context's error.
+func (n *Node) waitTermCommitLocked(ctx context.Context) error {
+	for {
+		if n.stopped {
+			return ErrStopped
+		}
+		if n.state != Leader {
+			return ErrNotLeader
+		}
+		if n.termAtLocked(n.commitIndex) == n.currentTerm {
+			return nil
+		}
+		// Newly elected: wait for the no-op (or any entry of this term)
+		// to commit, then check again.
+		wait := n.termCommitted
+		n.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			n.mu.Lock()
+			return ctx.Err()
+		}
+		n.mu.Lock()
+	}
+}
+
 // confirmReadsLocked completes every pending read that a majority,
 // counting this leader, has confirmed.
 func (n *Node) confirmReadsLocked() {
@@ -366,13 +408,7 @@ func (n *Node) confirmReadsLocked() {
 	}
 	keep := n.reads[:0]
 	for _, r := range n.reads {
-		acks := 1 // this leader
-		for _, p := range n.peers {
-			if n.ackedSeq[p] >= r.seq {
-				acks++
-			}
-		}
-		if n.hasMajority(acks) {
+		if n.quorumLocked(func(id string) bool { return id == n.cfg.ID || n.ackedSeq[id] >= r.seq }) {
 			r.done <- nil
 		} else {
 			keep = append(keep, r)
@@ -431,6 +467,12 @@ func (n *Node) tick(now time.Time) {
 			n.broadcastLocked()
 		}
 	default:
+		if !n.members.IsVoter(n.cfg.ID) {
+			// A node outside the configuration, or not yet promoted to
+			// voter, never campaigns. It waits for a leader to contact it.
+			n.resetElectionTimerLocked()
+			return
+		}
 		if !now.Before(n.electionDeadline) {
 			if n.cfg.DisablePreVote {
 				n.startElectionLocked()
@@ -445,13 +487,9 @@ func (n *Node) tick(now time.Time) {
 // answered within ElectionTimeoutMax. Any answer in the current term
 // counts, matching log or not: it shows the peer still accepts us.
 func (n *Node) quorumActiveLocked(now time.Time) bool {
-	active := 1 // this leader
-	for _, p := range n.peers {
-		if now.Sub(n.lastAck[p]) < n.cfg.ElectionTimeoutMax {
-			active++
-		}
-	}
-	return n.hasMajority(active)
+	return n.quorumLocked(func(id string) bool {
+		return id == n.cfg.ID || now.Sub(n.lastAck[id]) < n.cfg.ElectionTimeoutMax
+	})
 }
 
 // --- elections -----------------------------------------------------------
@@ -471,19 +509,19 @@ func (n *Node) startPreVoteLocked() {
 		LastLogTerm:  n.lastLogTermLocked(),
 		PreVote:      true,
 	}
-	votes := 1 // our own
-	if n.hasMajority(votes) {
+	granted := map[string]bool{n.cfg.ID: true} // our own; guarded by mu
+	if n.quorumLocked(func(id string) bool { return granted[id] }) {
 		n.startElectionLocked()
 		return
 	}
 	n.logf("starting pre-vote for term %d", args.Term)
-	for _, peer := range n.peers {
+	for _, peer := range n.voterPeersLocked() {
 		n.wg.Add(1)
-		go n.requestPreVote(peer, args, round, &votes)
+		go n.requestPreVote(peer, args, round, granted)
 	}
 }
 
-func (n *Node) requestPreVote(peer string, args *RequestVoteArgs, round uint64, votes *int) {
+func (n *Node) requestPreVote(peer string, args *RequestVoteArgs, round uint64, granted map[string]bool) {
 	defer n.wg.Done()
 	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 	defer cancel()
@@ -510,8 +548,8 @@ func (n *Node) requestPreVote(peer string, args *RequestVoteArgs, round uint64, 
 	if !reply.VoteGranted || round != n.preVoteRound || n.state == Leader || n.currentTerm+1 != args.Term {
 		return
 	}
-	*votes++
-	if n.hasMajority(*votes) {
+	granted[peer] = true
+	if n.quorumLocked(func(id string) bool { return granted[id] }) {
 		n.preVoteRound++ // later grants for this round change nothing
 		n.startElectionLocked()
 	}
@@ -537,18 +575,18 @@ func (n *Node) startElectionLocked() {
 		LastLogIndex: n.lastLogIndexLocked(),
 		LastLogTerm:  n.lastLogTermLocked(),
 	}
-	votes := 1 // our own
-	if n.hasMajority(votes) {
+	granted := map[string]bool{n.cfg.ID: true} // our own; guarded by mu
+	if n.quorumLocked(func(id string) bool { return granted[id] }) {
 		n.becomeLeaderLocked()
 		return
 	}
-	for _, peer := range n.peers {
+	for _, peer := range n.voterPeersLocked() {
 		n.wg.Add(1)
-		go n.requestVote(peer, args, &votes)
+		go n.requestVote(peer, args, granted)
 	}
 }
 
-func (n *Node) requestVote(peer string, args *RequestVoteArgs, votes *int) {
+func (n *Node) requestVote(peer string, args *RequestVoteArgs, granted map[string]bool) {
 	defer n.wg.Done()
 	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 	defer cancel()
@@ -570,8 +608,8 @@ func (n *Node) requestVote(peer string, args *RequestVoteArgs, votes *int) {
 	if n.state != Candidate || n.currentTerm != args.Term || !reply.VoteGranted {
 		return
 	}
-	*votes++
-	if n.hasMajority(*votes) {
+	granted[peer] = true
+	if n.quorumLocked(func(id string) bool { return granted[id] }) {
 		n.becomeLeaderLocked()
 	}
 }
@@ -583,7 +621,7 @@ func (n *Node) becomeLeaderLocked() {
 
 	last := n.lastLogIndexLocked()
 	n.nextIndex = make(map[string]uint64, len(n.peers))
-	n.matchIndex = make(map[string]uint64, len(n.cfg.Peers))
+	n.matchIndex = make(map[string]uint64, len(n.peers)+1)
 	for _, p := range n.peers {
 		n.nextIndex[p] = last + 1
 		n.matchIndex[p] = 0
@@ -620,8 +658,34 @@ func (n *Node) becomeLeaderLocked() {
 	n.broadcastLocked()
 }
 
-func (n *Node) hasMajority(votes int) bool {
-	return votes > len(n.cfg.Peers)/2
+// quorumLocked reports whether a majority of the voting members satisfy
+// ok. Non-voters never count, and neither does this node unless it votes:
+// a leader that is removing itself still leads until the change commits,
+// but no longer counts toward majorities (thesis section 4.2.2).
+func (n *Node) quorumLocked(ok func(id string) bool) bool {
+	voters, yes := 0, 0
+	for _, m := range n.members {
+		if !m.Voter {
+			continue
+		}
+		voters++
+		if ok(m.ID) {
+			yes++
+		}
+	}
+	return voters > 0 && yes > voters/2
+}
+
+// voterPeersLocked returns the other voting members: the nodes asked for
+// votes.
+func (n *Node) voterPeersLocked() []string {
+	var out []string
+	for _, m := range n.members {
+		if m.Voter && m.ID != n.cfg.ID {
+			out = append(out, m.ID)
+		}
+	}
+	return out
 }
 
 // --- replication ---------------------------------------------------------
@@ -734,8 +798,9 @@ func (n *Node) sendAppend(ctx context.Context, cancel context.CancelFunc, peer s
 		n.stepDownLocked(reply.Term)
 		return
 	}
-	// Ignore replies from an earlier term or after losing leadership.
-	if n.state != Leader || n.currentTerm != args.Term {
+	// Ignore replies from an earlier term, after losing leadership, or
+	// from a peer that has since left the configuration.
+	if n.state != Leader || n.currentTerm != args.Term || !n.isPeerLocked(peer) {
 		return
 	}
 	// The peer answered in our term, so it still accepts us as leader,
@@ -817,7 +882,7 @@ func (n *Node) sendSnapshot(ctx context.Context, cancel context.CancelFunc, peer
 		n.stepDownLocked(reply.Term)
 		return
 	}
-	if n.state != Leader || n.currentTerm != args.Term {
+	if n.state != Leader || n.currentTerm != args.Term || !n.isPeerLocked(peer) {
 		return
 	}
 	// As with AppendEntries, any answer in our term confirms leadership.
@@ -851,13 +916,7 @@ func (n *Node) advanceCommitLocked() {
 			// along the log), so none of them can be committed by count.
 			return
 		}
-		count := 0
-		for _, id := range n.cfg.Peers {
-			if n.matchIndex[id] >= idx {
-				count++
-			}
-		}
-		if n.hasMajority(count) {
+		if n.quorumLocked(func(id string) bool { return n.matchIndex[id] >= idx }) {
 			n.setCommitLocked(idx)
 			return
 		}
@@ -876,6 +935,14 @@ func (n *Node) setCommitLocked(idx uint64) {
 	if n.state == Leader && n.termCommitted != nil && n.termAtLocked(idx) == n.currentTerm {
 		close(n.termCommitted) // reads can now trust commitIndex
 		n.termCommitted = nil
+	}
+	if n.state == Leader && n.membersIndex <= n.commitIndex && !n.members.IsVoter(n.cfg.ID) {
+		// The configuration that removed this leader has committed. The
+		// others go on without it (thesis section 4.2.2). Keep the term:
+		// nothing newer has been seen.
+		n.logf("no longer a voting member; stepping down in term %d", n.currentTerm)
+		n.stepDownLocked(n.currentTerm)
+		n.leaderID = ""
 	}
 }
 
@@ -956,11 +1023,12 @@ func (n *Node) maybeSnapshot(last LogEntry) {
 	// Save the snapshot before compacting: until it is durable, the log
 	// is the only record of these entries. Both happen under the lock so
 	// an installed snapshot can't be overwritten by this older one.
-	if err := n.cfg.Snapshots.SaveSnapshot(Snapshot{Index: last.Index, Term: last.Term, Data: data}); err != nil {
+	members, _ := n.membershipAtLocked(last.Index)
+	if err := n.cfg.Snapshots.SaveSnapshot(Snapshot{Index: last.Index, Term: last.Term, Membership: members, Data: data}); err != nil {
 		n.logf("save snapshot at %d failed: %v", last.Index, err)
 		return
 	}
-	if err := n.compactLocked(last.Index, true); err != nil {
+	if err := n.compactLocked(last.Index, true, members); err != nil {
 		n.logf("compact log through %d failed: %v", last.Index, err)
 		return
 	}
@@ -970,8 +1038,9 @@ func (n *Node) maybeSnapshot(last LogEntry) {
 // compactLocked drops every entry through index, on disk and then in
 // memory. With keepSuffix false, every entry after index goes too: they
 // conflict with a snapshot from the leader. The entry at index (or, if
-// the log is too short, the snapshot) becomes the new sentinel.
-func (n *Node) compactLocked(index uint64, keepSuffix bool) error {
+// the log is too short, the snapshot) becomes the new sentinel, and
+// members, the configuration as of index, is remembered in its place.
+func (n *Node) compactLocked(index uint64, keepSuffix bool, members Membership) error {
 	base := n.log[0].Index
 	var keep []LogEntry
 	sentinelTerm := uint64(0)
@@ -987,6 +1056,8 @@ func (n *Node) compactLocked(index uint64, keepSuffix bool) error {
 	log := make([]LogEntry, 1, len(keep)+1)
 	log[0] = LogEntry{Index: index, Term: sentinelTerm}
 	n.log = append(log, keep...)
+	n.snapMembers = members
+	n.refreshMembersLocked()
 	return nil
 }
 
@@ -1164,7 +1235,13 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) (*InstallSnapsho
 	// matches the leader and the entries after it can stay. Otherwise
 	// none of our log can be trusted against the snapshot.
 	keep := snap.Index <= n.lastLogIndexLocked() && n.termAtLocked(snap.Index) == snap.Term
-	if err := n.compactLocked(snap.Index, keep); err != nil {
+	members := snap.Membership
+	if len(members) == 0 {
+		// From a leader that predates membership changes: its
+		// configuration never changed, so ours is still right.
+		members, _ = n.membershipAtLocked(min(snap.Index, n.lastLogIndexLocked()))
+	}
+	if err := n.compactLocked(snap.Index, keep, members); err != nil {
 		return nil, err
 	}
 	n.log[0].Term = snap.Term
@@ -1215,14 +1292,33 @@ func (n *Node) persistLocked(term uint64, votedFor string) error {
 }
 
 // appendLocked writes entries to disk, then to memory.
+//
+// A configuration entry takes effect as soon as it is appended, before it
+// commits (thesis section 4.1). One that can't be decoded is refused
+// before anything is written.
 func (n *Node) appendLocked(entries []LogEntry) error {
 	if len(entries) == 0 {
 		return nil
+	}
+	var members Membership
+	var membersIndex uint64
+	for _, e := range entries {
+		if e.Type != EntryConfig {
+			continue
+		}
+		m, err := DecodeMembership(e.Command)
+		if err != nil {
+			return fmt.Errorf("raft: configuration entry %d: %w", e.Index, err)
+		}
+		members, membersIndex = m, e.Index
 	}
 	if err := n.cfg.Log.Append(entries); err != nil {
 		return fmt.Errorf("raft: append log: %w", err)
 	}
 	n.log = append(n.log, entries...)
+	if membersIndex > 0 {
+		n.setMembersLocked(members, membersIndex)
+	}
 	return nil
 }
 
@@ -1236,6 +1332,11 @@ func (n *Node) truncateLocked(index uint64) error {
 	// reader may still hold.
 	i := index - n.log[0].Index
 	n.log = n.log[:i:i]
+	if n.membersIndex >= index {
+		// The configuration came from an entry that is gone: fall back to
+		// the one before it.
+		n.refreshMembersLocked()
+	}
 	return nil
 }
 

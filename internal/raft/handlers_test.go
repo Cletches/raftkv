@@ -195,7 +195,7 @@ func TestVoteRequiresUpToDateLog(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			n := newTestNode(t, &memStable{})
-			n.log = []LogEntry{{0, 0, nil}, {1, 1, nil}, {2, 2, nil}, {3, 2, nil}}
+			n.log = []LogEntry{{Index: 0}, {Index: 1, Term: 1}, {Index: 2, Term: 2}, {Index: 3, Term: 2}}
 
 			r := mustVote(t, n, RequestVoteArgs{Term: 5, CandidateID: "b", LastLogIndex: tc.lastIndex, LastLogTerm: tc.lastTerm})
 			if r.VoteGranted != tc.want {

@@ -29,8 +29,23 @@ const (
 type Config struct {
 	// ID is this node's unique name.
 	ID string
-	// Peers lists the IDs of every node in the cluster, including this one.
+	// Peers lists the voting members of a new cluster, including this
+	// node. It is the starting configuration, used only while the log and
+	// snapshot hold none; after that, membership changes go through the
+	// log (DESIGN.md, Membership changes). Leave it empty on a node that
+	// will join an existing cluster: it then waits, never starting an
+	// election, until the leader adds it.
 	Peers []string
+	// PeerAddrs, if set, gives the address of each node in Peers. They are
+	// recorded in the starting configuration so nodes added later can
+	// learn where everyone is.
+	PeerAddrs map[string]string
+	// MembershipChanged, if set, is called with the node's configuration
+	// whenever it changes, and once from NewNode. A configuration takes
+	// effect as soon as it is in the log, before it commits, and can be
+	// rolled back if the entry is overwritten. It is called with the
+	// node's lock held: it must return quickly and must not call the Node.
+	MembershipChanged func(Membership)
 
 	Transport Transport
 	Stable    StableStore
@@ -100,7 +115,7 @@ func (c *Config) withDefaults() (Config, error) {
 	if out.ID == "" {
 		return out, errors.New("raft: config needs an ID")
 	}
-	if !slices.Contains(out.Peers, out.ID) {
+	if len(out.Peers) > 0 && !slices.Contains(out.Peers, out.ID) {
 		return out, fmt.Errorf("raft: peers must include this node's ID %q", out.ID)
 	}
 	// A repeated or empty peer ID would make the majority count wrong.

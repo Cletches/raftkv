@@ -21,6 +21,7 @@ fuzz:
 	go test -run '^$$' -fuzz '^FuzzScanLog$$' -fuzztime $(FUZZTIME) ./internal/storage
 	go test -run '^$$' -fuzz '^FuzzRestoreStateMachine$$' -fuzztime $(FUZZTIME) ./internal/kv
 	go test -run '^$$' -fuzz '^FuzzApplyEntry$$' -fuzztime $(FUZZTIME) ./internal/kv
+	go test -run '^$$' -fuzz '^FuzzDecodeMembership$$' -fuzztime $(FUZZTIME) ./internal/raft
 
 # Needs protoc (generated with 29.3), protoc-gen-go v1.36.6, and
 # protoc-gen-go-grpc v1.5.1 on PATH. Generated code is committed under gen/.

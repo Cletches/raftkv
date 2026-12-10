@@ -7,7 +7,10 @@ import (
 	"os"
 )
 
-// Cluster maps each node ID to the host:port it serves on.
+// Cluster maps each founding member's ID to the host:port it serves on.
+// raftkv uses it only for a node's first start; after that the node's
+// membership comes from its log (DESIGN.md, Membership changes). kvctl
+// needs just one reachable node from it.
 //
 //	{"nodes": {"n1": "127.0.0.1:7001", "n2": "127.0.0.1:7002"}}
 type Cluster struct {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"slices"
 	"strconv"
@@ -170,14 +171,21 @@ func (t *simTransport) AppendEntries(ctx context.Context, peer string, args *App
 // --- cluster harness ------------------------------------------------------
 
 type cluster struct {
-	t      *testing.T
-	net    *simNet
-	ids    []string
-	stores map[string]*memStable
-	logs   map[string]*memLog
-	snaps  map[string]*memSnap
-	seed   int64
-	tune   func(*Config) // adjusts every node's config; may be nil
+	t   *testing.T
+	net *simNet
+	// ids is the nodes the helpers wait on and check: the founders plus
+	// nodes added with addNode, minus those retired. Only the test
+	// goroutine changes it, under mu; watch reads nodes instead.
+	ids []string
+	// founders is the starting configuration every founding node gets as
+	// Config.Peers. Nodes added with addNode get none: they join.
+	founders []string
+	joiners  map[string]bool
+	stores   map[string]*memStable
+	logs     map[string]*memLog
+	snaps    map[string]*memSnap
+	seed     int64
+	tune     func(*Config) // adjusts every node's config; may be nil
 
 	mu    sync.Mutex
 	nodes map[string]*Node
@@ -218,6 +226,7 @@ func newClusterWith(t *testing.T, size int, seed int64, tune func(*Config)) *clu
 		// seed s and seed s+1 from sharing node timeouts.
 		seed:      seed * 1000,
 		nodes:     map[string]*Node{},
+		joiners:   map[string]bool{},
 		leaderOf:  map[uint64]string{},
 		stopWatch: make(chan struct{}),
 		watchDone: make(chan struct{}),
@@ -225,6 +234,7 @@ func newClusterWith(t *testing.T, size int, seed int64, tune func(*Config)) *clu
 	for i := range size {
 		c.ids = append(c.ids, string(rune('a'+i)))
 	}
+	c.founders = slices.Clone(c.ids)
 	for _, id := range c.ids {
 		c.stores[id] = &memStable{}
 		c.logs[id] = &memLog{}
@@ -239,9 +249,13 @@ func newClusterWith(t *testing.T, size int, seed int64, tune func(*Config)) *clu
 func (c *cluster) startNode(id string) {
 	c.t.Helper()
 	c.seed++
+	peers := c.founders
+	if c.joiners[id] {
+		peers = nil
+	}
 	cfg := Config{
 		ID:              id,
-		Peers:           c.ids,
+		Peers:           peers,
 		Transport:       &simTransport{net: c.net, from: id},
 		Stable:          c.stores[id],
 		Log:             c.logs[id],
@@ -271,6 +285,30 @@ func (c *cluster) startNode(id string) {
 	c.net.connected[id] = true
 	c.net.mu.Unlock()
 	n.Start()
+}
+
+// addNode starts a new node that is in no configuration: it waits for the
+// leader to add it. From here on the helpers count it like any other node.
+func (c *cluster) addNode(id string) {
+	c.t.Helper()
+	c.stores[id] = &memStable{}
+	c.logs[id] = &memLog{}
+	c.snaps[id] = &memSnap{}
+	c.joiners[id] = true
+	c.mu.Lock()
+	c.ids = append(c.ids, id)
+	c.mu.Unlock()
+	c.startNode(id)
+}
+
+// retire stops the helpers from waiting on or checking a node, after it
+// has been removed from the configuration. It keeps running (and stays
+// connected) until the cluster shuts down, so tests can see what a removed
+// node does.
+func (c *cluster) retire(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ids = slices.DeleteFunc(slices.Clone(c.ids), func(x string) bool { return x == id })
 }
 
 // restart stops a node and starts a fresh one on the same stable store,
@@ -385,8 +423,11 @@ func (c *cluster) watch() {
 			return
 		case <-tick.C:
 		}
-		for _, id := range c.ids {
-			term, state, _ := c.node(id).Status()
+		c.mu.Lock()
+		nodes := maps.Clone(c.nodes)
+		c.mu.Unlock()
+		for id, n := range nodes {
+			term, state, _ := n.Status()
 			if state != Leader {
 				continue
 			}
@@ -403,8 +444,11 @@ func (c *cluster) watch() {
 func (c *cluster) shutdown() {
 	close(c.stopWatch)
 	<-c.watchDone
-	for _, id := range c.ids {
-		c.node(id).Stop()
+	c.mu.Lock()
+	nodes := maps.Clone(c.nodes)
+	c.mu.Unlock()
+	for _, n := range nodes {
+		n.Stop()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -533,7 +577,7 @@ func (c *cluster) appliedCmds(id string) []string {
 	defer c.mu.Unlock()
 	var out []string
 	for _, e := range c.applied[id] {
-		if len(e.Command) > 0 {
+		if e.Type == EntryNormal && len(e.Command) > 0 {
 			out = append(out, string(e.Command))
 		}
 	}

@@ -34,12 +34,26 @@ func (s State) String() string {
 	}
 }
 
+// EntryType says what a log entry holds.
+type EntryType uint8
+
+const (
+	// EntryNormal holds a command for the state machine. An empty Command
+	// is a leader's no-op.
+	EntryNormal EntryType = iota
+	// EntryConfig holds a new cluster configuration, encoded with
+	// EncodeMembership (DESIGN.md, Membership changes). It is passed to
+	// Apply like any entry; the state machine should skip it.
+	EntryConfig
+)
+
 // LogEntry is one entry in the replicated log. Real entries begin at
 // index 1. Once a snapshot has replaced the start of the log, the entries
 // it covers are gone and the log begins after it.
 type LogEntry struct {
 	Index   uint64
 	Term    uint64
+	Type    EntryType
 	Command []byte
 }
 
@@ -131,7 +145,11 @@ type LogStore interface {
 type Snapshot struct {
 	Index uint64
 	Term  uint64
-	Data  []byte
+	// Membership is the cluster configuration as of Index. Snapshots
+	// written before membership changes existed have none; the node then
+	// falls back to Config.Peers.
+	Membership Membership
+	Data       []byte
 }
 
 // SnapshotStore holds a node's most recent snapshot. Save must not return
@@ -146,6 +164,22 @@ type SnapshotStore interface {
 
 // ErrStopped is returned by RPC handlers after the node has been stopped.
 var ErrStopped = errors.New("raft: node stopped")
+
+// Errors from AddServer and RemoveServer.
+var (
+	// ErrChangeInProgress means an earlier membership change has not
+	// committed yet. Only one change may be in flight at a time.
+	ErrChangeInProgress = errors.New("raft: another membership change is in progress")
+	// ErrNotCaughtUp means a new server did not catch up with the leader's
+	// log in time. It stays in the configuration as a non-voter; calling
+	// AddServer again resumes, and RemoveServer takes it out.
+	ErrNotCaughtUp = errors.New("raft: new server did not catch up with the log")
+	// ErrLastVoter means the change would leave the cluster with no voters.
+	ErrLastVoter = errors.New("raft: cannot remove the last voting member")
+	// ErrAddressConflict means a member with that ID exists at another
+	// address. Remove it first.
+	ErrAddressConflict = errors.New("raft: member exists with a different address")
+)
 
 // ErrNotLeader is returned by ReadIndex on a node that is not the leader,
 // or that stopped leading before the read was confirmed.

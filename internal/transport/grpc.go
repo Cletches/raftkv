@@ -7,6 +7,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -76,14 +77,22 @@ func (s *Server) AppendEntries(_ context.Context, req *raftv1.AppendEntriesReque
 
 // InstallSnapshot implements raftv1.RaftServer.
 func (s *Server) InstallSnapshot(_ context.Context, req *raftv1.InstallSnapshotRequest) (*raftv1.InstallSnapshotResponse, error) {
+	snap := raft.Snapshot{
+		Index: req.GetLastIncludedIndex(),
+		Term:  req.GetLastIncludedTerm(),
+		Data:  req.GetData(),
+	}
+	if b := req.GetMembership(); len(b) > 0 {
+		m, err := raft.DecodeMembership(b)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		snap.Membership = m
+	}
 	reply, err := s.h.HandleInstallSnapshot(&raft.InstallSnapshotArgs{
 		Term:     req.GetTerm(),
 		LeaderID: req.GetLeaderId(),
-		Snapshot: raft.Snapshot{
-			Index: req.GetLastIncludedIndex(),
-			Term:  req.GetLastIncludedTerm(),
-			Data:  req.GetData(),
-		},
+		Snapshot: snap,
 	})
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
@@ -108,9 +117,8 @@ var reconnectParams = grpc.ConnectParams{
 // Client sends Raft RPCs to peers. It opens one connection per peer on
 // first use and reuses it. The caller's context sets each RPC's deadline.
 type Client struct {
-	addrs map[string]string // peer ID -> host:port
-
 	mu       sync.Mutex
+	addrs    map[string]string // peer ID -> host:port
 	conns    map[string]*grpc.ClientConn
 	failures map[string]int // consecutive failed RPCs per peer
 }
@@ -146,7 +154,30 @@ var _ raft.Transport = (*Client)(nil)
 
 // NewClient returns a client for the given peers.
 func NewClient(addrs map[string]string) *Client {
-	return &Client{addrs: addrs, conns: map[string]*grpc.ClientConn{}, failures: map[string]int{}}
+	a := maps.Clone(addrs)
+	if a == nil {
+		a = map[string]string{}
+	}
+	return &Client{addrs: a, conns: map[string]*grpc.ClientConn{}, failures: map[string]int{}}
+}
+
+// SetMembers records the addresses in a cluster configuration, so peers
+// added since the client was built can be reached. A peer whose address
+// changed is redialed. Members with no address keep the one the client
+// already has. Wire it to raft.Config.MembershipChanged.
+func (c *Client) SetMembers(m raft.Membership) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, x := range m {
+		if x.Addr == "" || c.addrs[x.ID] == x.Addr {
+			continue
+		}
+		c.addrs[x.ID] = x.Addr
+		if conn, ok := c.conns[x.ID]; ok {
+			conn.Close()
+			delete(c.conns, x.ID)
+		}
+	}
 }
 
 func (c *Client) stub(peer string) (raftv1.RaftClient, error) {
@@ -228,7 +259,7 @@ func appendArgsToProto(a *raft.AppendEntriesArgs) *raftv1.AppendEntriesRequest {
 		LeaderCommit: a.LeaderCommit,
 	}
 	for _, e := range a.Entries {
-		req.Entries = append(req.Entries, &raftv1.LogEntry{Index: e.Index, Term: e.Term, Command: e.Command})
+		req.Entries = append(req.Entries, &raftv1.LogEntry{Index: e.Index, Term: e.Term, Type: raftv1.EntryType(e.Type), Command: e.Command})
 	}
 	return req
 }
@@ -242,7 +273,7 @@ func appendArgsFromProto(req *raftv1.AppendEntriesRequest) *raft.AppendEntriesAr
 		LeaderCommit: req.GetLeaderCommit(),
 	}
 	for _, e := range req.GetEntries() {
-		a.Entries = append(a.Entries, raft.LogEntry{Index: e.GetIndex(), Term: e.GetTerm(), Command: e.GetCommand()})
+		a.Entries = append(a.Entries, raft.LogEntry{Index: e.GetIndex(), Term: e.GetTerm(), Type: raft.EntryType(e.GetType()), Command: e.GetCommand()})
 	}
 	return a
 }
@@ -253,13 +284,17 @@ func (c *Client) InstallSnapshot(ctx context.Context, peer string, args *raft.In
 	if err != nil {
 		return nil, err
 	}
-	resp, err := stub.InstallSnapshot(ctx, &raftv1.InstallSnapshotRequest{
+	req := &raftv1.InstallSnapshotRequest{
 		Term:              args.Term,
 		LeaderId:          args.LeaderID,
 		LastIncludedIndex: args.Snapshot.Index,
 		LastIncludedTerm:  args.Snapshot.Term,
 		Data:              args.Snapshot.Data,
-	})
+	}
+	if len(args.Snapshot.Membership) > 0 {
+		req.Membership = raft.EncodeMembership(args.Snapshot.Membership)
+	}
+	resp, err := stub.InstallSnapshot(ctx, req)
 	c.record(peer, err)
 	if err != nil {
 		return nil, err

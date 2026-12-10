@@ -6,14 +6,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	kvv1 "github.com/Cletches/raftkv/gen/kv/v1"
+	"github.com/Cletches/raftkv/internal/raft"
 	"github.com/Cletches/raftkv/internal/transport"
 )
 
@@ -29,11 +33,11 @@ const DefaultAttemptTimeout = 1500 * time.Millisecond
 type Client struct {
 	AttemptTimeout time.Duration
 
-	addrs map[string]string // node ID -> host:port
-	ids   []string
-	id    string
+	id string
 
-	mu     sync.Mutex // one operation at a time
+	mu     sync.Mutex        // one operation at a time
+	addrs  map[string]string // node ID -> host:port; grows as leaders are learned
+	ids    []string          // the nodes the client was given, tried in turn
 	seq    uint64
 	leader string
 	conns  map[string]*grpc.ClientConn
@@ -50,7 +54,7 @@ func NewClient(addrs map[string]string) *Client {
 	_, _ = rand.Read(b[:])
 	return &Client{
 		AttemptTimeout: DefaultAttemptTimeout,
-		addrs:          addrs,
+		addrs:          maps.Clone(addrs),
 		ids:            ids,
 		id:             hex.EncodeToString(b[:]),
 		conns:          map[string]*grpc.ClientConn{},
@@ -59,8 +63,8 @@ func NewClient(addrs map[string]string) *Client {
 
 // Put sets key to value.
 func (c *Client) Put(ctx context.Context, key string, value []byte) error {
-	return c.do(ctx, func(ctx context.Context, stub kvv1.KVClient, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
-		resp, err := stub.Put(ctx, &kvv1.PutRequest{Header: h, Key: key, Value: value})
+	return c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+		resp, err := kvv1.NewKVClient(conn).Put(ctx, &kvv1.PutRequest{Header: h, Key: key, Value: value})
 		return resp.GetHeader(), err
 	})
 }
@@ -69,8 +73,8 @@ func (c *Client) Put(ctx context.Context, key string, value []byte) error {
 func (c *Client) Get(ctx context.Context, key string) ([]byte, bool, error) {
 	var value []byte
 	var found bool
-	err := c.do(ctx, func(ctx context.Context, stub kvv1.KVClient, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
-		resp, err := stub.Get(ctx, &kvv1.GetRequest{Header: h, Key: key})
+	err := c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+		resp, err := kvv1.NewKVClient(conn).Get(ctx, &kvv1.GetRequest{Header: h, Key: key})
 		value, found = resp.GetValue(), resp.GetFound()
 		return resp.GetHeader(), err
 	})
@@ -79,13 +83,45 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, bool, error) {
 
 // Delete removes key. Deleting a missing key is not an error.
 func (c *Client) Delete(ctx context.Context, key string) error {
-	return c.do(ctx, func(ctx context.Context, stub kvv1.KVClient, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
-		resp, err := stub.Delete(ctx, &kvv1.DeleteRequest{Header: h, Key: key})
+	return c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+		resp, err := kvv1.NewKVClient(conn).Delete(ctx, &kvv1.DeleteRequest{Header: h, Key: key})
 		return resp.GetHeader(), err
 	})
 }
 
-type call func(ctx context.Context, stub kvv1.KVClient, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error)
+// AddServer adds a server to the cluster as a voting member. Start it with
+// -join first. It returns once the server has caught up and become a
+// voter. Retrying is safe.
+func (c *Client) AddServer(ctx context.Context, id, addr string) error {
+	return c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, _ *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+		resp, err := kvv1.NewClusterClient(conn).AddServer(ctx, &kvv1.AddServerRequest{Id: id, Address: addr})
+		return resp.GetHeader(), err
+	})
+}
+
+// RemoveServer takes a server out of the cluster. Retrying is safe.
+func (c *Client) RemoveServer(ctx context.Context, id string) error {
+	return c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, _ *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+		resp, err := kvv1.NewClusterClient(conn).RemoveServer(ctx, &kvv1.RemoveServerRequest{Id: id})
+		return resp.GetHeader(), err
+	})
+}
+
+// Members returns the cluster's members, as the leader sees them.
+func (c *Client) Members(ctx context.Context) (raft.Membership, error) {
+	var m raft.Membership
+	err := c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, _ *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+		resp, err := kvv1.NewClusterClient(conn).ListMembers(ctx, &kvv1.ListMembersRequest{})
+		m = nil
+		for _, x := range resp.GetMembers() {
+			m = append(m, raft.Member{ID: x.GetId(), Addr: x.GetAddress(), Voter: x.GetVoter()})
+		}
+		return resp.GetHeader(), err
+	})
+	return m, err
+}
+
+type call func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error)
 
 func (c *Client) do(ctx context.Context, fn call) error {
 	c.mu.Lock()
@@ -107,14 +143,16 @@ func (c *Client) do(ctx context.Context, fn call) error {
 			target = c.ids[next%len(c.ids)]
 			next++
 		}
-		stub, err := c.stub(target)
+		conn, err := c.conn(target)
 		if err != nil {
 			return err
 		}
 		attempt, cancel := context.WithTimeout(ctx, c.AttemptTimeout)
-		resp, err := fn(attempt, stub, h)
+		resp, err := fn(attempt, conn, h)
 		cancel()
-		switch {
+		switch code := status.Code(err); {
+		case code == codes.InvalidArgument || code == codes.FailedPrecondition:
+			return fmt.Errorf("kv: %s", status.Convert(err).Message()) // retrying won't help
 		case err != nil:
 			lastErr = err
 			c.leader = "" // node down or slow; try another
@@ -122,6 +160,12 @@ func (c *Client) do(ctx context.Context, fn call) error {
 		case resp.GetNotLeader():
 			lastErr = fmt.Errorf("node %s is not the leader", target)
 			hint := resp.GetLeaderId()
+			if addr := resp.GetLeaderAddress(); hint != "" && addr != "" && c.addrs[hint] != addr {
+				// A leader the client wasn't told about, such as a node
+				// added since it started, or one that moved.
+				c.addrs[hint] = addr
+				c.dropConn(hint)
+			}
 			if hint == target || c.addrs[hint] == "" {
 				hint = ""
 			}
@@ -136,9 +180,9 @@ func (c *Client) do(ctx context.Context, fn call) error {
 	}
 }
 
-func (c *Client) stub(id string) (kvv1.KVClient, error) {
+func (c *Client) conn(id string) (*grpc.ClientConn, error) {
 	if conn, ok := c.conns[id]; ok {
-		return kvv1.NewKVClient(conn), nil
+		return conn, nil
 	}
 	addr, ok := c.addrs[id]
 	if !ok {
@@ -152,7 +196,14 @@ func (c *Client) stub(id string) (kvv1.KVClient, error) {
 		return nil, fmt.Errorf("kv: dial %s: %w", id, err)
 	}
 	c.conns[id] = conn
-	return kvv1.NewKVClient(conn), nil
+	return conn, nil
+}
+
+func (c *Client) dropConn(id string) {
+	if conn, ok := c.conns[id]; ok {
+		conn.Close()
+		delete(c.conns, id)
+	}
 }
 
 // Close closes the client's connections.

@@ -43,6 +43,7 @@ func TestLogAppendAndReopen(t *testing.T) {
 
 	want := entries(1, 3, 1)
 	want = append(want, raft.LogEntry{Index: 4, Term: 2}) // empty command, like a no-op
+	want = append(want, raft.LogEntry{Index: 5, Term: 2, Type: raft.EntryConfig, Command: []byte("members")})
 	if err := s.Append(want[:3]); err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +57,17 @@ func TestLogAppendAndReopen(t *testing.T) {
 
 	if got := load(t, openLog(t, path)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("after reopen Load() = %v, want %v", got, want)
+	}
+}
+
+// A term with the top bit set would read back as a configuration entry.
+func TestLogRejectsHugeTerm(t *testing.T) {
+	s := openLog(t, filepath.Join(t.TempDir(), "log"))
+	if err := s.Append([]raft.LogEntry{{Index: 1, Term: 1 << 63}}); err == nil {
+		t.Fatal("Append accepted a term of 2^63")
+	}
+	if err := s.Append([]raft.LogEntry{{Index: 1, Term: 1, Type: 7}}); err == nil {
+		t.Fatal("Append accepted an unknown entry type")
 	}
 }
 

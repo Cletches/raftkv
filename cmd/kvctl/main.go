@@ -3,6 +3,12 @@
 //	kvctl -config cluster.json put KEY VALUE
 //	kvctl -config cluster.json get KEY
 //	kvctl -config cluster.json delete KEY
+//	kvctl -config cluster.json members
+//	kvctl -config cluster.json add-server ID HOST:PORT
+//	kvctl -config cluster.json remove-server ID
+//
+// The config file only needs to list one reachable node: kvctl follows
+// the leader from there, even to a node added after the file was written.
 package main
 
 import (
@@ -14,6 +20,7 @@ import (
 
 	"github.com/Cletches/raftkv/internal/config"
 	"github.com/Cletches/raftkv/internal/kv"
+	"github.com/Cletches/raftkv/internal/raft"
 )
 
 func main() {
@@ -21,11 +28,12 @@ func main() {
 	timeout := flag.Duration("timeout", 10*time.Second, "give up after this long")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: kvctl [-config FILE] [-timeout D] put KEY VALUE | get KEY | delete KEY")
+		fmt.Fprintln(os.Stderr, "       kvctl [-config FILE] [-timeout D] members | add-server ID HOST:PORT | remove-server ID")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 	args := flag.Args()
-	if len(args) < 2 {
+	if len(args) < 1 {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -58,6 +66,26 @@ func main() {
 		}
 	case args[0] == "delete" && len(args) == 2:
 		err = cl.Delete(ctx, args[1])
+		if err == nil {
+			fmt.Println("OK")
+		}
+	case args[0] == "members" && len(args) == 1:
+		var m raft.Membership
+		m, err = cl.Members(ctx)
+		for _, x := range m {
+			role := "voter"
+			if !x.Voter {
+				role = "non-voter"
+			}
+			fmt.Printf("%s\t%s\t%s\n", x.ID, x.Addr, role)
+		}
+	case args[0] == "add-server" && len(args) == 3:
+		err = cl.AddServer(ctx, args[1], args[2])
+		if err == nil {
+			fmt.Println("OK")
+		}
+	case args[0] == "remove-server" && len(args) == 2:
+		err = cl.RemoveServer(ctx, args[1])
 		if err == nil {
 			fmt.Println("OK")
 		}

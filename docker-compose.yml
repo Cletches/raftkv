@@ -32,6 +32,16 @@ services:
     command: ["-id", "n5", "-snapshot-threshold", "10"]
     volumes: ["n5-data:/data"]
 
+  # A sixth node that isn't in the cluster file. It starts with no members
+  # and waits to be added:
+  #   docker compose --profile join up -d n6
+  #   docker compose run --rm kvctl add-server n6 n6:7000
+  n6:
+    <<: *node
+    profiles: ["join"]
+    command: ["-id", "n6", "-join", "-addr", "n6:7000", "-snapshot-threshold", "10"]
+    volumes: ["n6-data:/data"]
+
   # docker compose run --rm kvctl put city Accra
   kvctl:
     image: raftkv:dev
@@ -45,3 +55,4 @@ volumes:
   n3-data:
   n4-data:
   n5-data:
+  n6-data:

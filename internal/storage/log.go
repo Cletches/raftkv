@@ -19,8 +19,12 @@ import (
 //	crc     uint32  CRC32 (Castagnoli) of the body
 //	body:
 //	  index uint64
-//	  term  uint64
+//	  term  uint64  the top bit marks a configuration entry
 //	  cmd   [length-16]byte
+//
+// Logs written before membership changes existed never set the top bit
+// of the term, so they load unchanged as normal entries. Terms never come
+// near 2^63.
 //
 // Records are only ever appended. A conflict truncates the file at the
 // start of the first conflicting record. On open, the first record that is
@@ -32,6 +36,7 @@ import (
 // one, so after a crash the file holds either the old log or the new one.
 // Logs written before compaction existed load unchanged.
 const (
+	configBit     = uint64(1) << 63
 	recordHeader  = 8
 	recordBodyMin = 16
 	maxRecordBody = 64 << 20
@@ -143,9 +148,13 @@ func (s *FileLogStore) Load() ([]raft.LogEntry, error) {
 		if _, err := io.ReadFull(r, body); err != nil {
 			return nil, fmt.Errorf("storage: read log: %w", err)
 		}
+		term := binary.LittleEndian.Uint64(body[8:])
 		e := raft.LogEntry{
 			Index: binary.LittleEndian.Uint64(body[0:]),
-			Term:  binary.LittleEndian.Uint64(body[8:]),
+			Term:  term &^ configBit,
+		}
+		if term&configBit != 0 {
+			e.Type = raft.EntryConfig
 		}
 		if len(body) > recordBodyMin {
 			e.Command = body[recordBodyMin:]
@@ -172,6 +181,15 @@ func (s *FileLogStore) Append(entries []raft.LogEntry) error {
 		if e.Index != next {
 			return fmt.Errorf("storage: append index %d, want %d", e.Index, next)
 		}
+		term := e.Term
+		switch {
+		case term&configBit != 0:
+			return fmt.Errorf("storage: entry %d has term %d, too large to store", e.Index, e.Term)
+		case e.Type == raft.EntryConfig:
+			term |= configBit
+		case e.Type != raft.EntryNormal:
+			return fmt.Errorf("storage: entry %d has unknown type %d", e.Index, e.Type)
+		}
 		bodyLen := recordBodyMin + len(e.Command)
 		if bodyLen > maxRecordBody {
 			return fmt.Errorf("storage: entry %d is %d bytes, max %d", e.Index, bodyLen, maxRecordBody)
@@ -179,7 +197,7 @@ func (s *FileLogStore) Append(entries []raft.LogEntry) error {
 		rec := make([]byte, recordHeader+bodyLen)
 		body := rec[recordHeader:]
 		binary.LittleEndian.PutUint64(body[0:], e.Index)
-		binary.LittleEndian.PutUint64(body[8:], e.Term)
+		binary.LittleEndian.PutUint64(body[8:], term)
 		copy(body[recordBodyMin:], e.Command)
 		binary.LittleEndian.PutUint32(rec[0:], uint32(bodyLen))
 		binary.LittleEndian.PutUint32(rec[4:], crc32.Checksum(body, crcTable))

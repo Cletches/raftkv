@@ -24,6 +24,9 @@ type Proposer interface {
 	Propose(cmd []byte) (index, term uint64, isLeader bool, err error)
 	ReadIndex(ctx context.Context) (uint64, error)
 	Status() (term uint64, state raft.State, leaderID string)
+	Membership() raft.Membership
+	AddServer(ctx context.Context, id, addr string) error
+	RemoveServer(ctx context.Context, id string) error
 }
 
 type waiter struct {
@@ -68,8 +71,22 @@ func (s *Server) SetNode(n Proposer) {
 	s.node = n
 }
 
-// Register adds the KV service to a gRPC server.
-func (s *Server) Register(g *grpc.Server) { kvv1.RegisterKVServer(g, s) }
+// Register adds the KV and Cluster services to a gRPC server.
+func (s *Server) Register(g *grpc.Server) {
+	kvv1.RegisterKVServer(g, s)
+	kvv1.RegisterClusterServer(g, &clusterService{s: s})
+}
+
+// notLeader is the header for a request this node can't serve because it
+// isn't the leader. It names the leader and its address, when known.
+func notLeader(n Proposer) *kvv1.ResponseHeader {
+	_, _, leader := n.Status()
+	h := &kvv1.ResponseHeader{NotLeader: true, LeaderId: leader}
+	if m, ok := n.Membership().Get(leader); ok {
+		h.LeaderAddress = m.Addr
+	}
+	return h
+}
 
 // Apply is the raft.Config.Apply callback. Raft calls it once per committed
 // entry, in order, from one goroutine.
@@ -78,7 +95,9 @@ func (s *Server) Apply(e raft.LogEntry) {
 	defer s.mu.Unlock()
 
 	var r Result
-	if len(e.Command) > 0 { // empty = a leader's no-op
+	// Skip a leader's no-op (empty) and configuration entries, which are
+	// Raft's own business.
+	if e.Type == raft.EntryNormal && len(e.Command) > 0 {
 		cmd, err := decodeCommand(e.Command)
 		if err != nil {
 			// Every node decodes the same bytes, so every node skips the
@@ -126,9 +145,9 @@ func (s *Server) submit(ctx context.Context, cmd *kvv1.Command) (Result, *kvv1.R
 		return Result{}, nil, status.Error(codes.Unavailable, err.Error())
 	}
 	if !isLeader {
-		_, _, leader := s.node.Status()
+		h := notLeader(s.node)
 		s.mu.Unlock()
-		return Result{}, &kvv1.ResponseHeader{NotLeader: true, LeaderId: leader}, nil
+		return Result{}, h, nil
 	}
 	w := &waiter{term: term, done: make(chan Result, 1), lost: make(chan struct{})}
 	if old, ok := s.waiters[idx]; ok {
@@ -145,8 +164,7 @@ func (s *Server) submit(ctx context.Context, cmd *kvv1.Command) (Result, *kvv1.R
 	case r := <-w.done:
 		return r, &kvv1.ResponseHeader{}, nil
 	case <-w.lost:
-		_, _, leader := s.node.Status()
-		return Result{}, &kvv1.ResponseHeader{NotLeader: true, LeaderId: leader}, nil
+		return Result{}, notLeader(s.node), nil
 	case <-timeout.C:
 	case <-ctx.Done():
 	}
@@ -238,8 +256,7 @@ func (s *Server) Get(ctx context.Context, req *kvv1.GetRequest) (*kvv1.GetRespon
 	idx, err := node.ReadIndex(ctx)
 	switch {
 	case errors.Is(err, raft.ErrNotLeader):
-		_, _, leader := node.Status()
-		return &kvv1.GetResponse{Header: &kvv1.ResponseHeader{NotLeader: true, LeaderId: leader}}, nil
+		return &kvv1.GetResponse{Header: notLeader(node)}, nil
 	case err != nil:
 		return nil, status.Error(codes.Unavailable, "kv: could not confirm leadership for a read: "+err.Error())
 	}

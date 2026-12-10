@@ -20,8 +20,17 @@ import (
 
 // Config describes one node.
 type Config struct {
-	ID      string
-	Addrs   map[string]string // every node's ID -> host:port, including this one
+	ID string
+	// Addrs maps each founding member's ID to its host:port, including
+	// this node's. It is the cluster's starting configuration, used until
+	// the node's log or snapshot holds one (DESIGN.md, Membership changes).
+	Addrs map[string]string
+	// Join starts a node that is not a founding member: it ignores Addrs,
+	// listens on Addr, and waits for the leader to add it (kvctl
+	// add-server). Keep it set when restarting a node that joined this way.
+	Join bool
+	// Addr is where a joining node listens. Ignored without Join.
+	Addr    string
 	DataDir string
 	// Listener, if set, is used instead of listening on Addrs[ID]. Tests use
 	// it to grab a free port first.
@@ -51,7 +60,14 @@ type Node struct {
 
 // Start opens the data directory, recovers state, and starts serving.
 func Start(cfg Config) (*Node, error) {
-	if _, ok := cfg.Addrs[cfg.ID]; !ok {
+	listenAddr := cfg.Addrs[cfg.ID]
+	if cfg.Join {
+		listenAddr = cfg.Addr
+	}
+	if listenAddr == "" && cfg.Listener == nil {
+		if cfg.Join {
+			return nil, fmt.Errorf("server: a joining node needs an address to listen on")
+		}
 		return nil, fmt.Errorf("server: no address for this node %q", cfg.ID)
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
@@ -62,12 +78,16 @@ func Start(cfg Config) (*Node, error) {
 		return nil, err
 	}
 
-	peers := make([]string, 0, len(cfg.Addrs))
-	for id := range cfg.Addrs {
-		peers = append(peers, id)
+	var peers []string
+	var peerAddrs map[string]string
+	if !cfg.Join {
+		for id := range cfg.Addrs {
+			peers = append(peers, id)
+		}
+		peerAddrs = cfg.Addrs
 	}
 	kvs := kv.NewServer()
-	client := transport.NewClient(cfg.Addrs)
+	client := transport.NewClient(peerAddrs)
 	var peerTransport raft.Transport = client
 	if cfg.WrapTransport != nil {
 		peerTransport = cfg.WrapTransport(cfg.ID, client)
@@ -75,11 +95,14 @@ func Start(cfg Config) (*Node, error) {
 	rcfg := raft.Config{
 		ID:        cfg.ID,
 		Peers:     peers,
-		Transport: peerTransport,
-		Stable:    storage.NewFileStateStore(filepath.Join(cfg.DataDir, "raft.state")),
-		Log:       logStore,
-		Apply:     kvs.Apply,
-		Logf:      cfg.Logf,
+		PeerAddrs: peerAddrs,
+		// The transport learns the addresses of members added later.
+		MembershipChanged: client.SetMembers,
+		Transport:         peerTransport,
+		Stable:            storage.NewFileStateStore(filepath.Join(cfg.DataDir, "raft.state")),
+		Log:               logStore,
+		Apply:             kvs.Apply,
+		Logf:              cfg.Logf,
 
 		Snapshots:         storage.NewFileSnapshotStore(filepath.Join(cfg.DataDir, "raft.snapshot")),
 		TakeSnapshot:      kvs.TakeSnapshot,
@@ -98,7 +121,7 @@ func Start(cfg Config) (*Node, error) {
 
 	lis := cfg.Listener
 	if lis == nil {
-		lis, err = net.Listen("tcp", cfg.Addrs[cfg.ID])
+		lis, err = net.Listen("tcp", listenAddr)
 		if err != nil {
 			logStore.Close()
 			return nil, fmt.Errorf("server: listen: %w", err)
