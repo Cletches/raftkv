@@ -19,6 +19,16 @@ import (
 // makes the retry safe.
 const DefaultApplyTimeout = time.Second
 
+// DefaultSessionTTL is how long a client session may sit idle before the
+// leader expires it (DESIGN.md, Client sessions). It must be far longer
+// than any client keeps retrying one operation.
+const DefaultSessionTTL = time.Hour
+
+// maxSweepInterval caps how often, in the leader's time, a command carries
+// an expiry cutoff. Each one costs the state machine a pass over its
+// sessions.
+const maxSweepInterval = time.Minute
+
 // Proposer is the part of *raft.Node the server needs.
 type Proposer interface {
 	Propose(cmd []byte) (index, term uint64, isLeader bool, err error)
@@ -43,11 +53,16 @@ type Server struct {
 	kvv1.UnimplementedKVServer
 
 	ApplyTimeout time.Duration
+	// SessionTTL is how long a session may sit idle before this node, when
+	// it leads, expires it. Zero or less turns expiry off.
+	SessionTTL time.Duration
 
-	mu      sync.Mutex
-	node    Proposer
-	sm      *StateMachine
-	waiters map[uint64]*waiter
+	mu sync.Mutex
+	// lastSweep is when this node last proposed an expiry cutoff.
+	lastSweep time.Time
+	node      Proposer
+	sm        *StateMachine
+	waiters   map[uint64]*waiter
 	// applied is the index of the last entry applied to sm. appliedCh is
 	// closed and replaced on every apply, so reads can wait for an index.
 	applied   uint64
@@ -58,6 +73,7 @@ type Server struct {
 func NewServer() *Server {
 	return &Server{
 		ApplyTimeout: DefaultApplyTimeout,
+		SessionTTL:   DefaultSessionTTL,
 		sm:           NewStateMachine(),
 		waiters:      map[uint64]*waiter{},
 		appliedCh:    make(chan struct{}),
@@ -106,7 +122,7 @@ func (s *Server) Apply(e raft.LogEntry) {
 			cmd = nil
 		}
 		if cmd != nil {
-			r = s.sm.Apply(cmd)
+			r = s.sm.Apply(e.Index, cmd)
 		}
 	}
 	s.applied = e.Index
@@ -126,17 +142,25 @@ func (s *Server) Apply(e raft.LogEntry) {
 	}
 }
 
-// submit proposes cmd and waits until it is applied.
+// submit stamps cmd with this node's clock, proposes it, and waits until
+// it is applied. Only the leader's proposals reach the log, so every time
+// in the log is a leader's.
 func (s *Server) submit(ctx context.Context, cmd *kvv1.Command) (Result, *kvv1.ResponseHeader, error) {
-	b, err := encodeCommand(cmd)
-	if err != nil {
-		return Result{}, nil, status.Error(codes.Internal, err.Error())
-	}
-
 	s.mu.Lock()
 	if s.node == nil {
 		s.mu.Unlock()
 		return Result{}, nil, status.Error(codes.Unavailable, "kv: node not ready")
+	}
+	now := time.Now()
+	cmd.TimeMs = now.UnixMilli()
+	sweep := s.SessionTTL > 0 && now.Sub(s.lastSweep) >= min(s.SessionTTL/10, maxSweepInterval)
+	if sweep {
+		cmd.ExpireBeforeMs = now.Add(-s.SessionTTL).UnixMilli()
+	}
+	b, err := encodeCommand(cmd)
+	if err != nil {
+		s.mu.Unlock()
+		return Result{}, nil, status.Error(codes.Internal, err.Error())
 	}
 	// Propose and register under s.mu. Apply takes s.mu too, so the entry
 	// can't be applied before its waiter exists.
@@ -149,6 +173,9 @@ func (s *Server) submit(ctx context.Context, cmd *kvv1.Command) (Result, *kvv1.R
 		h := notLeader(s.node)
 		s.mu.Unlock()
 		return Result{}, h, nil
+	}
+	if sweep {
+		s.lastSweep = now
 	}
 	w := &waiter{term: term, done: make(chan Result, 1), lost: make(chan struct{})}
 	if old, ok := s.waiters[idx]; ok {
@@ -163,7 +190,7 @@ func (s *Server) submit(ctx context.Context, cmd *kvv1.Command) (Result, *kvv1.R
 	defer timeout.Stop()
 	select {
 	case r := <-w.done:
-		return r, &kvv1.ResponseHeader{}, nil
+		return r, &kvv1.ResponseHeader{SessionExpired: r.SessionExpired}, nil
 	case <-w.lost:
 		return Result{}, notLeader(s.node), nil
 	case <-timeout.C:
@@ -179,20 +206,33 @@ func (s *Server) submit(ctx context.Context, cmd *kvv1.Command) (Result, *kvv1.R
 	return Result{}, nil, status.Error(codes.Unavailable, "kv: timed out waiting for commit")
 }
 
-func (s *Server) header(h *kvv1.RequestHeader) (string, uint64, error) {
-	if h.GetClientId() == "" || h.GetSeq() == 0 {
-		return "", 0, status.Error(codes.InvalidArgument, "kv: client_id and seq are required")
+// writeCommand starts the command for a write from its request header:
+// a sequence number, and a session (session_id, or client_id from older
+// clients).
+func writeCommand(h *kvv1.RequestHeader, op kvv1.Command_Op) (*kvv1.Command, error) {
+	if (h.GetSessionId() == 0 && h.GetClientId() == "") || h.GetSeq() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "kv: a session (session_id or client_id) and seq are required")
 	}
-	return h.GetClientId(), h.GetSeq(), nil
+	return &kvv1.Command{Op: op, SessionId: h.GetSessionId(), ClientId: h.GetClientId(), Seq: h.GetSeq()}, nil
+}
+
+// RegisterClient implements kvv1.KVServer.
+func (s *Server) RegisterClient(ctx context.Context, _ *kvv1.RegisterClientRequest) (*kvv1.RegisterClientResponse, error) {
+	r, h, err := s.submit(ctx, &kvv1.Command{Op: kvv1.Command_OP_REGISTER})
+	if err != nil {
+		return nil, err
+	}
+	return &kvv1.RegisterClientResponse{Header: h, SessionId: r.SessionID}, nil
 }
 
 // Put implements kvv1.KVServer.
 func (s *Server) Put(ctx context.Context, req *kvv1.PutRequest) (*kvv1.PutResponse, error) {
-	id, seq, err := s.header(req.GetHeader())
+	cmd, err := writeCommand(req.GetHeader(), kvv1.Command_OP_PUT)
 	if err != nil {
 		return nil, err
 	}
-	_, h, err := s.submit(ctx, &kvv1.Command{Op: kvv1.Command_OP_PUT, Key: req.GetKey(), Value: req.GetValue(), ClientId: id, Seq: seq})
+	cmd.Key, cmd.Value = req.GetKey(), req.GetValue()
+	_, h, err := s.submit(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -242,9 +282,7 @@ func (s *Server) RestoreSnapshot(snap raft.Snapshot) error {
 // cut-off leader can't get that confirmation, so it never serves a stale
 // value; the client times out there and tries another node.
 func (s *Server) Get(ctx context.Context, req *kvv1.GetRequest) (*kvv1.GetResponse, error) {
-	if _, _, err := s.header(req.GetHeader()); err != nil {
-		return nil, err
-	}
+	// Reads need no session: serving one twice changes nothing.
 	s.mu.Lock()
 	node := s.node
 	s.mu.Unlock()
@@ -281,15 +319,24 @@ func (s *Server) Get(ctx context.Context, req *kvv1.GetRequest) (*kvv1.GetRespon
 
 // Delete implements kvv1.KVServer.
 func (s *Server) Delete(ctx context.Context, req *kvv1.DeleteRequest) (*kvv1.DeleteResponse, error) {
-	id, seq, err := s.header(req.GetHeader())
+	cmd, err := writeCommand(req.GetHeader(), kvv1.Command_OP_DELETE)
 	if err != nil {
 		return nil, err
 	}
-	_, h, err := s.submit(ctx, &kvv1.Command{Op: kvv1.Command_OP_DELETE, Key: req.GetKey(), ClientId: id, Seq: seq})
+	cmd.Key = req.GetKey()
+	_, h, err := s.submit(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}
 	return &kvv1.DeleteResponse{Header: h}, nil
+}
+
+// Sessions reports how many client sessions this node's state machine
+// holds.
+func (s *Server) Sessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sm.Sessions()
 }
 
 // Len reports how many keys this node's state machine holds.

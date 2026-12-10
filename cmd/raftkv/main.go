@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/Cletches/raftkv/internal/config"
 	"github.com/Cletches/raftkv/internal/server"
@@ -26,6 +27,7 @@ func main() {
 	dataDir := flag.String("data", "", "directory for this node's state and log (default ./data/<id>)")
 	verbose := flag.Bool("v", false, "log elections, leadership changes and snapshots")
 	snapEvery := flag.Uint64("snapshot-threshold", 0, "entries to apply between snapshots (0 = 8192)")
+	sessionTTL := flag.Duration("session-ttl", time.Hour, "expire client sessions idle this long, when this node leads (0 = never)")
 	join := flag.Bool("join", false, "join an existing cluster instead of founding one: ignore -config and wait to be added with kvctl add-server")
 	addr := flag.String("addr", "", "host:port to listen on (required with -join)")
 	flag.Parse()
@@ -36,7 +38,10 @@ func main() {
 	if *dataDir == "" {
 		*dataDir = "data/" + *id
 	}
-	cfg := server.Config{ID: *id, DataDir: *dataDir, SnapshotThreshold: *snapEvery}
+	cfg := server.Config{ID: *id, DataDir: *dataDir, SnapshotThreshold: *snapEvery, SessionTTL: *sessionTTL}
+	if *sessionTTL == 0 {
+		cfg.SessionTTL = -1 // never expire
+	}
 	if *join {
 		if *addr == "" {
 			log.Fatal("raftkv: -join needs -addr")

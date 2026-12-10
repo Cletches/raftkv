@@ -11,6 +11,18 @@ service KV {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
+  // Opens a client session through the log (DESIGN.md, Client sessions).
+  // Writes that carry its session_id are deduplicated, and are rejected
+  // with session_expired once the session has been idle too long, rather
+  // than risk applying a late retry twice.
+  rpc RegisterClient(RegisterClientRequest) returns (RegisterClientResponse);
+}
+
+message RegisterClientRequest {}
+
+message RegisterClientResponse {
+  ResponseHeader header = 1;
+  uint64 session_id = 2;
 }
 
 // Cluster changes and reports the cluster's membership. Only the leader
@@ -67,12 +79,15 @@ message Member {
   bool voter = 3;
 }
 
-// Every request carries the client's ID and a sequence number that goes up
-// by one per operation. A retried request reuses its sequence number, so the
+// Every write carries a session and a sequence number that goes up by one
+// per operation. A retried request reuses its sequence number, so the
 // state machine can return the first result instead of applying it twice.
+// The session is session_id, from RegisterClient, or, from clients older
+// than v1.6, client_id, a random ID the client picked.
 message RequestHeader {
   string client_id = 1;
   uint64 seq = 2;
+  uint64 session_id = 3;
 }
 
 message ResponseHeader {
@@ -81,6 +96,9 @@ message ResponseHeader {
   // The leader's address, when known, so a client can reach a leader that
   // isn't in its list of nodes (one added since the client started).
   string leader_address = 3;
+  // The write's session_id is unknown: it expired, or never existed. The
+  // write was not applied.
+  bool session_expired = 4;
 }
 
 message PutRequest {
@@ -120,12 +138,22 @@ message Command {
     OP_PUT = 1;
     OP_GET = 2;
     OP_DELETE = 3;
+    // Opens a session whose ID is this entry's log index.
+    OP_REGISTER = 4;
   }
   Op op = 1;
   string key = 2;
   bytes value = 3;
   string client_id = 4;
   uint64 seq = 5;
+  uint64 session_id = 6;
+  // The leader's clock when it proposed the command, in Unix
+  // milliseconds. It marks when the session was last used.
+  int64 time_ms = 7;
+  // If set, sessions last used before this time are dropped before the
+  // command is applied. The leader sets it now and then; every node drops
+  // the same sessions at the same entry, whatever its own clock says.
+  int64 expire_before_ms = 8;
 }
 
 // StateSnapshot is the state machine image in a Raft snapshot: every key,
@@ -133,11 +161,15 @@ message Command {
 // arrives after a snapshot is still recognised as a duplicate.
 message StateSnapshot {
   map<string, bytes> data = 1;
+  // Sessions keyed by client_id, from clients older than v1.6.
   map<string, Session> sessions = 2;
+  // Sessions opened with RegisterClient, keyed by session_id.
+  map<uint64, Session> registered = 3;
 }
 
 message Session {
   uint64 seq = 1;
   bool found = 2;
   bytes value = 3;
+  int64 last_used_ms = 4;
 }

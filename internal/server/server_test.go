@@ -20,6 +20,8 @@ type testCluster struct {
 	dirs  map[string]string
 	wrap  func(id string, t raft.Transport) raft.Transport
 	tune  func(*raft.Config)
+	// sessionTTL is every node's Config.SessionTTL.
+	sessionTTL time.Duration
 
 	mu    sync.Mutex
 	nodes map[string]*Node
@@ -39,7 +41,14 @@ func startClusterWith(t testing.TB, size int, wrap func(string, raft.Transport) 
 // node's Raft config.
 func startClusterTuned(t testing.TB, size int, wrap func(string, raft.Transport) raft.Transport, tune func(*raft.Config)) *testCluster {
 	t.Helper()
-	c := &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}, wrap: wrap, tune: tune}
+	return startClusterSessions(t, size, wrap, tune, 0)
+}
+
+// startClusterSessions is startClusterTuned plus a session TTL for every
+// node (0 means the default).
+func startClusterSessions(t testing.TB, size int, wrap func(string, raft.Transport) raft.Transport, tune func(*raft.Config), ttl time.Duration) *testCluster {
+	t.Helper()
+	c := &testCluster{t: t, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}, wrap: wrap, tune: tune, sessionTTL: ttl}
 	listeners := map[string]net.Listener{}
 	for i := range size {
 		id := fmt.Sprintf("n%d", i+1)
@@ -74,7 +83,7 @@ func (c *testCluster) ids() []string {
 
 func (c *testCluster) start(id string, lis net.Listener) {
 	c.t.Helper()
-	n, err := Start(Config{ID: id, Addrs: c.addrs, DataDir: c.dirs[id], Listener: lis, WrapTransport: c.wrap, TuneRaft: c.tune})
+	n, err := Start(Config{ID: id, Addrs: c.addrs, DataDir: c.dirs[id], Listener: lis, WrapTransport: c.wrap, TuneRaft: c.tune, SessionTTL: c.sessionTTL})
 	if err != nil {
 		c.t.Fatalf("start %s: %v", id, err)
 	}

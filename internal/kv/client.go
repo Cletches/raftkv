@@ -24,23 +24,37 @@ import (
 // DefaultAttemptTimeout bounds one try against one node.
 const DefaultAttemptTimeout = 1500 * time.Millisecond
 
+// ErrSessionExpired means the client's session expired while a write was
+// being retried, so the cluster can no longer tell whether an earlier try
+// was applied. The write may or may not have happened. The client opens a
+// new session for its next write.
+var ErrSessionExpired = errors.New("kv: session expired while retrying; the write may or may not have been applied")
+
+// errUnimplemented marks a call the server doesn't support.
+var errUnimplemented = errors.New("kv: not supported by the server")
+
 // Client talks to a raftkv cluster. It finds the leader on its own and
-// retries until the caller's context ends. Every operation gets a fresh
-// sequence number that is reused on retry, so a write that times out and
-// is sent again still happens once.
+// retries until the caller's context ends. Before its first write it opens
+// a session (RegisterClient). Every write gets a fresh sequence number in
+// that session that is reused on retry, so a write that times out and is
+// sent again still happens once.
 //
 // A Client runs one operation at a time; concurrent calls are serialized.
 type Client struct {
 	AttemptTimeout time.Duration
 
+	// id is a random client ID. Servers older than v1.6, which can't open
+	// sessions, use it as the session instead.
 	id string
 
-	mu     sync.Mutex        // one operation at a time
-	addrs  map[string]string // node ID -> host:port; grows as leaders are learned
-	ids    []string          // the nodes the client was given, tried in turn
-	seq    uint64
-	leader string
-	conns  map[string]*grpc.ClientConn
+	mu      sync.Mutex        // one operation at a time
+	addrs   map[string]string // node ID -> host:port; grows as leaders are learned
+	ids     []string          // the nodes the client was given, tried in turn
+	seq     uint64
+	session uint64 // 0 until registered
+	legacy  bool   // the server has no RegisterClient: use id
+	leader  string
+	conns   map[string]*grpc.ClientConn
 }
 
 // NewClient returns a client for the cluster whose nodes are at addrs.
@@ -63,7 +77,7 @@ func NewClient(addrs map[string]string) *Client {
 
 // Put sets key to value.
 func (c *Client) Put(ctx context.Context, key string, value []byte) error {
-	return c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+	return c.write(ctx, func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
 		resp, err := kvv1.NewKVClient(conn).Put(ctx, &kvv1.PutRequest{Header: h, Key: key, Value: value})
 		return resp.GetHeader(), err
 	})
@@ -83,7 +97,7 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, bool, error) {
 
 // Delete removes key. Deleting a missing key is not an error.
 func (c *Client) Delete(ctx context.Context, key string) error {
-	return c.do(ctx, func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+	return c.write(ctx, func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
 		resp, err := kvv1.NewKVClient(conn).Delete(ctx, &kvv1.DeleteRequest{Header: h, Key: key})
 		return resp.GetHeader(), err
 	})
@@ -133,20 +147,89 @@ func (c *Client) Members(ctx context.Context) (raft.Membership, error) {
 
 type call func(ctx context.Context, conn *grpc.ClientConn, h *kvv1.RequestHeader) (*kvv1.ResponseHeader, error)
 
+// do runs fn, which needs no session (a read or a cluster change), at the
+// leader.
 func (c *Client) do(ctx context.Context, fn call) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.seq++
-	h := &kvv1.RequestHeader{ClientId: c.id, Seq: c.seq}
+	c.seq++ // servers older than v1.6 want one on reads too
+	_, _, err := c.send(ctx, c.header(), fn)
+	return err
+}
 
+// write runs a write in the client's session (DESIGN.md, Client sessions).
+// If the session has expired, the write was not applied this time. If no
+// earlier try could have been applied either, the write goes again in a
+// new session. Otherwise the outcome is unknown: ErrSessionExpired.
+func (c *Client) write(ctx context.Context, fn call) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.registerLocked(ctx); err != nil {
+		return err
+	}
+	c.seq++
+	resp, uncertain, err := c.send(ctx, c.header(), fn)
+	if err != nil || !resp.GetSessionExpired() {
+		return err
+	}
+	c.session = 0
+	if uncertain {
+		return ErrSessionExpired
+	}
+	if err := c.registerLocked(ctx); err != nil {
+		return err
+	}
+	resp, _, err = c.send(ctx, c.header(), fn)
+	if err == nil && resp.GetSessionExpired() {
+		c.session = 0
+		return ErrSessionExpired // a brand-new session expired: the TTL is far too short
+	}
+	return err
+}
+
+// registerLocked opens a session if the client has none.
+func (c *Client) registerLocked(ctx context.Context) error {
+	if c.session != 0 || c.legacy {
+		return nil
+	}
+	var id uint64
+	_, _, err := c.send(ctx, &kvv1.RequestHeader{}, func(ctx context.Context, conn *grpc.ClientConn, _ *kvv1.RequestHeader) (*kvv1.ResponseHeader, error) {
+		resp, err := kvv1.NewKVClient(conn).RegisterClient(ctx, &kvv1.RegisterClientRequest{})
+		id = resp.GetSessionId()
+		return resp.GetHeader(), err
+	})
+	switch {
+	case errors.Is(err, errUnimplemented):
+		c.legacy = true // a server older than v1.6: dedupe by client ID
+		return nil
+	case err != nil:
+		return fmt.Errorf("kv: open session: %w", err)
+	}
+	c.session = id
+	return nil
+}
+
+// header is the request header for the current operation.
+func (c *Client) header() *kvv1.RequestHeader {
+	if c.session != 0 {
+		return &kvv1.RequestHeader{SessionId: c.session, Seq: c.seq}
+	}
+	return &kvv1.RequestHeader{ClientId: c.id, Seq: c.seq}
+}
+
+// send tries fn until the leader answers it, following redirects and
+// retrying failed attempts until ctx ends. uncertain reports that some
+// attempt failed in a way that may have reached the leader: a timeout or
+// a dropped connection, as opposed to a clean "not leader".
+func (c *Client) send(ctx context.Context, h *kvv1.RequestHeader, fn call) (resp *kvv1.ResponseHeader, uncertain bool, err error) {
 	next := 0 // round-robin position when there's no leader hint
 	var lastErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			if lastErr != nil {
-				return fmt.Errorf("kv: %w (last error: %v)", err, lastErr)
+				return nil, uncertain, fmt.Errorf("kv: %w (last error: %v)", err, lastErr)
 			}
-			return err
+			return nil, uncertain, err
 		}
 		target := c.leader
 		if target == "" {
@@ -155,16 +238,19 @@ func (c *Client) do(ctx context.Context, fn call) error {
 		}
 		conn, err := c.conn(target)
 		if err != nil {
-			return err
+			return nil, uncertain, err
 		}
 		attempt, cancel := context.WithTimeout(ctx, c.AttemptTimeout)
 		resp, err := fn(attempt, conn, h)
 		cancel()
 		switch code := status.Code(err); {
+		case code == codes.Unimplemented:
+			return nil, uncertain, fmt.Errorf("%w: %s", errUnimplemented, status.Convert(err).Message())
 		case code == codes.InvalidArgument || code == codes.FailedPrecondition:
-			return fmt.Errorf("kv: %s", status.Convert(err).Message()) // retrying won't help
+			return nil, uncertain, fmt.Errorf("kv: %s", status.Convert(err).Message()) // retrying won't help
 		case err != nil:
 			lastErr = err
+			uncertain = true
 			c.leader = "" // node down or slow; try another
 			time.Sleep(20 * time.Millisecond)
 		case resp.GetNotLeader():
@@ -185,7 +271,7 @@ func (c *Client) do(ctx context.Context, fn call) error {
 			}
 		default:
 			c.leader = target
-			return nil
+			return resp, uncertain, nil
 		}
 	}
 }

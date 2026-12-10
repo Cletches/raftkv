@@ -147,7 +147,7 @@ Snapshots (see Snapshots) follow the same four rules.
 
 Without compaction the log grows forever, a restart replays all of it, and a follower that was away catches up one AppendEntries batch at a time. Each node therefore takes snapshots on its own, and the leader sends one to a follower that needs entries it no longer has (Raft paper, section 7).
 
-**Taking a snapshot.** After applying a batch, a node checks how many entries it has applied since its last snapshot. At 8192 (`-snapshot-threshold`; `Config.SnapshotThreshold`), it asks the state machine for an image. That happens on the apply goroutine between `Apply` calls, so the image is exactly the state after the last applied entry, with no locking in the state machine. The image holds the whole map and the per-client dedupe table: without the table, a client's retry that arrives after a snapshot would apply twice. The node then:
+**Taking a snapshot.** After applying a batch, a node checks how many entries it has applied since its last snapshot. At 8192 (`-snapshot-threshold`; `Config.SnapshotThreshold`), it asks the state machine for an image. That happens on the apply goroutine between `Apply` calls, so the image is exactly the state after the last applied entry, with no locking in the state machine. The image holds the whole map and the session (dedupe) table: without the table, a client's retry that arrives after a snapshot would apply twice. The node then:
 
 1. Saves the snapshot (index, term, image) to its file, atomically and fsynced. Until this is durable, the log is the only record of those entries.
 2. Compacts the log: deletes every entry through the snapshot's index. If entries remain, they are copied to a new file that is fsynced and renamed over the old one.
@@ -236,12 +236,15 @@ Writes go through the Raft log. Reads use ReadIndex (see Reads below), which kee
 
 | Operation | Arguments | Returns |
 | --- | --- | --- |
-| `Put` | key, value, clientId, seq | ok, or not-leader with a leader hint |
-| `Get` | key, clientId, seq | value or not-found, or not-leader |
-| `Delete` | key, clientId, seq | ok, or not-leader |
+| `RegisterClient` | none | a session ID, or not-leader |
+| `Put` | key, value, sessionId, seq | ok, not-leader with a leader hint, or session-expired |
+| `Get` | key | value or not-found, or not-leader |
+| `Delete` | key, sessionId, seq | ok, not-leader, or session-expired |
+
+Clients older than v1.6 send a `clientId` instead of a `sessionId`; the server still accepts that (see Client sessions).
 
 - **Leader discovery:** a client tries any node. A follower answers "not leader" with the leader's id and address when it knows them. The client retries there, or another node after a timeout.
-- **Exactly-once writes:** the state machine keeps the last `seq` and result per `clientId`. A retried request with a `seq` it has already applied returns the stored result instead of applying twice. Reads don't need this: answering one twice changes nothing.
+- **Exactly-once writes:** the state machine keeps the last `seq` and result per session. A retried request with a `seq` it has already applied returns the stored result instead of applying twice. Reads don't need this: answering one twice changes nothing.
 - **Waiting:** the leader appends the command, then waits for that index to be applied. If leadership is lost first, it returns "not leader" rather than a guess.
 - **Never:** return success for a write that isn't committed, or serve a `Get` from a node's local map before ReadIndex has confirmed it.
 
@@ -260,6 +263,20 @@ If the leader steps down first, waiting reads fail with "not leader". A leader c
 Cost: one round of heartbeats and no disk writes. On loopback with 5 nodes a `Get` dropped from about 10 ms (two fsyncs, as for a `Put`) to about 0.2 ms.
 
 Lease-based reads would skip even the heartbeat round by trusting clock bounds. They are out of scope: ReadIndex is safe with no assumptions about clocks.
+
+### Client sessions
+
+Until v1.6 the dedupe table was keyed by a random client ID and never shrank. `kvctl` makes a new client per command, so every command left an entry behind, in memory and in every snapshot, forever. v1.6 follows the Raft thesis, section 6.3: sessions are opened through the log and expire through the log.
+
+- **Opening.** A client's first write is preceded by `RegisterClient`, which commits a register entry. The session ID is that entry's log index, so it is unique for the cluster's lifetime and an ID is never reused.
+- **Time comes from the log.** The leader stamps each command it proposes with its clock (`time_ms`). Every replica applies the same stamps, so every replica agrees on when each session was last used. A session's last-used time only moves forward, even if a new leader's clock is behind the old one's.
+- **Expiry comes from the log too.** At most every `min(TTL/10, 1 min)`, the leader attaches a cutoff (`expire_before_ms` = now − TTL) to the command it is proposing. Applying that command first drops every session last used before the cutoff. Replicas never consult their own clocks, so they expire exactly the same sessions at exactly the same log position. Expiry rides on writes: an idle cluster keeps its sessions until the next write, which is harmless.
+- **An expired session is refused, not guessed at.** A write naming a session the state machine doesn't hold is not applied; the reply says `session_expired`. Since IDs are never reused, this can't be confused with a live session.
+- **What the client does.** If no earlier attempt of this write could have reached the leader (every failure was a clean "not leader" or a refusal), it was certainly not applied: the client opens a new session and sends it again, and the caller never notices. If an attempt timed out or lost its connection, that attempt may have been applied before the session expired, so the client can't know. It returns `ErrSessionExpired` and lets the caller decide, rather than risk applying the write twice.
+
+**Safety.** Expiry can never cause a write in a registered session to be applied twice. Applying it needs a live session holding the write's `seq`, and once a session is gone it never comes back. (Client-ID entries, below, have no such guard: a retry that arrives after its entry expired is applied again. The TTL is far longer than any retry loop, so in practice this means a client that was cut off for an hour.) The cost of a wrong clock is availability, not correctness. A leader whose clock runs far ahead may expire sessions early, so some clients get `ErrSessionExpired` for writes they were retrying. The TTL (default 1 hour, `-session-ttl`) is far longer than any client keeps retrying one operation, so this takes a clock that is wrong by most of an hour.
+
+**Compatibility.** Commands with only a `clientId`, from old clients or replayed from old logs, still dedupe by client ID. Those entries carry a last-used time and expire like sessions (entries from before v1.6 have none, so the first cutoff drops them). A v1.6 client talking to an older server gets "unimplemented" from `RegisterClient` and falls back to its client ID. Every node must run v1.6 before any client uses sessions: an older follower would ignore the register entry's meaning and apply a session's writes without dedupe.
 
 ## Safety invariants and bugs to avoid
 
@@ -323,6 +340,7 @@ Decided 2026-12-03:
 | Log growth | Snapshots every 8192 applied entries, sent whole in one InstallSnapshot RPC (added after v1.2.0) |
 | Membership | One server at a time; new servers join as non-voters and become voters once caught up (added after v1.3.0) |
 | Leadership transfer | TimeoutNow to a caught-up voter, which skips PreVote; writes pause for at most an election timeout (added after v1.4.0) |
+| Client sessions | Registered through the log and expired by a leader-stamped cutoff after 1 hour idle, so every replica expires the same sessions (added after v1.5.0) |
 | Demo | `docker compose` with 5 nodes and a kill-the-leader script |
 | Old code | Start fully clean, reuse nothing |
 | Module path | `github.com/Cletches/raftkv` |
