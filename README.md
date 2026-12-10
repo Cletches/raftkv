@@ -26,9 +26,9 @@ With Docker running:
 ./scripts/demo.sh
 ```
 
-The script starts 5 nodes, writes a key, kills the leader, and keeps reading and writing with the 4 that are left. It then writes 25 more keys, so the others snapshot past where the old leader stopped, and brings it back: it catches up by installing the new leader's snapshot, without forcing an election. (The demo cluster snapshots every 10 entries instead of the default 8192.) An earlier run, before the snapshot step was added:
+The script starts 5 nodes, writes a key, kills the leader, and keeps reading and writing with the 4 that are left. It then writes 25 more keys, so the others snapshot past where the old leader stopped, and brings it back: it catches up by installing the new leader's snapshot, without forcing an election. (The demo cluster snapshots every 10 entries instead of the default 8192.) A run of the script:
 
-![Output of scripts/demo.sh: n5 is elected leader and city=Accra is written. n5 is killed and n4 becomes leader in term 2. Reads and writes keep working with 4 nodes, and n5 rejoins without forcing an election.](docs/images/demo-docker.png)
+![Output of scripts/demo.sh: n5 is elected leader and city=Accra is written. n5 is killed and n4 becomes leader in term 2. Reads and writes keep working with 4 nodes, and 25 more keys are written while n5 is down. n5 comes back, installs a snapshot at index 20 from n4, and rejoins without forcing an election; reads return Kumasi and value25.](docs/images/demo-docker.png)
 
 The cluster keeps running afterwards, so you can try it yourself:
 
