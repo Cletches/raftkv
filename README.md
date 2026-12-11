@@ -52,7 +52,7 @@ docker compose --profile join down -v     # stop and delete the data
 
 ## Run it without Docker
 
-Builds with Go 1.27.5, the toolchain `go.mod` names. Any `go` command from Go 1.21 on downloads it automatically, unless `GOTOOLCHAIN=local` is set; then you need Go 1.26 or later. From a clone of this repo:
+Inside the repo, the `go` command builds with Go 1.27.5, the toolchain `go.mod` names, and downloads it if yours is older. That works with Go 1.21 or later, or with Go 1.26 or later if `GOTOOLCHAIN=local` is set. From a clone of this repo:
 
 ```sh
 go build -o bin/ ./cmd/...
@@ -73,7 +73,13 @@ pkill -f bin/raftkv                      # stop everything
 
 Each node keeps its data in `data/<id>/`, so a restarted node picks up where it left off.
 
-Or install the binaries with `go install github.com/Cletches/raftkv/cmd/...@latest`.
+Or install the binaries without cloning:
+
+```sh
+GOTOOLCHAIN=go1.27.5 go install github.com/Cletches/raftkv/cmd/...@latest
+```
+
+`go install` ignores the toolchain line in `go.mod` and builds with your own Go, and the binaries carry its standard library. The `GOTOOLCHAIN` setting makes it use Go 1.27.5; without it, use Go 1.26.12 or later, which has the standard library's security fixes.
 
 ## Usage
 
