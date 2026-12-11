@@ -4,9 +4,17 @@ Every release of raftkv, newest first. The [release notes](https://github.com/Cl
 
 To upgrade, restart nodes on the new binary one at a time. Data directories from every earlier version load unchanged. The **Upgrading** notes say when the order matters or a downgrade stops working.
 
+## v1.9.1: require a patched Go (2026-12-11)
+
+### Changed
+
+- **`go.mod` requires Go 1.26.12 or later** (`go 1.26.12`; it was `go 1.26.0`). `go install …@v1.9.0` with an older Go built the binaries with that Go's standard library: with Go 1.26.5, `govulncheck -mode=binary` found 17 known vulnerabilities in them, all fixed by Go 1.26.12. Now an older `go` command downloads Go 1.26.12 and builds with it, and the binaries have no vulnerabilities that raftkv's code reaches. One `encoding/json` vulnerability, GO-2026-7038, is fixed only in Go 1.27.5; raftkv doesn't call the affected code. Building inside the repo still uses Go 1.27.5.
+
+No code changes. If you installed v1.9.0 with `go install` using Go older than 1.26.12, reinstall.
+
 ## v1.9.0: hardening (2026-12-11)
 
-The final release: no new features, and nothing changes for clients or data directories.
+No new features, and nothing changes for clients or data directories.
 
 ### Changed
 
