@@ -287,16 +287,16 @@ func (n *Node) syncPeersLocked() {
 		if n.isPeerLocked(p) {
 			continue
 		}
-		for _, inflight := range []map[string]context.CancelFunc{n.appendInFlight, n.sendingSnapshot} {
-			if cancel := inflight[p]; cancel != nil {
-				cancel()
-			}
+		for _, inflight := range []map[string]*inFlight{n.appendInFlight, n.sendingSnapshot} {
+			inflight[p].stop()
 			delete(inflight, p)
 		}
 		delete(n.nextIndex, p)
 		delete(n.matchIndex, p)
 		delete(n.lastAck, p)
 		delete(n.ackedSeq, p)
+		delete(n.wholeSnapshots, p)
+		delete(n.snapshotRetryAt, p)
 	}
 }
 
