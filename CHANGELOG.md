@@ -4,9 +4,9 @@ Every release of raftkv, newest first. The [release notes](https://github.com/Cl
 
 To upgrade, restart nodes on the new binary one at a time. Data directories from every earlier version load unchanged. The **Upgrading** notes say when the order matters or a downgrade stops working.
 
-## Unreleased
+## v1.9.0: hardening (2026-12-11)
 
-Hardening: no new features.
+The final release: no new features, and nothing changes for clients or data directories.
 
 ### Changed
 
