@@ -1,12 +1,12 @@
-# raftkv v1 design
+# raftkv design
 
-Status: approved 2026-12-03. Implemented in v1.0.0; every stage below was merged by 2026-12-09. ReadIndex reads, PreVote, check-quorum, snapshots, membership changes, leadership transfer, client sessions, and the cluster version came after v1.0.0 and are described in their own sections.
+Status: complete. The v1 design was approved on 2026-12-03 and shipped as v1.0.0 on 2026-12-09. Everything added since has its own section below: ReadIndex reads, PreVote, check-quorum, snapshots sent in pieces, membership changes, leadership transfer, client sessions, and the cluster version. History lists the releases, and [CHANGELOG.md](CHANGELOG.md) has the details and upgrade notes of each.
 
 ## Goals and non-goals
 
-v1 is a 5-node Raft cluster in Go that elects a leader, replicates a log to every follower, and applies committed entries to an in-memory key-value store. A write succeeds only after a majority has stored it on disk.
+raftkv is a Raft cluster in Go that elects a leader, replicates a log to every follower, and applies committed entries to an in-memory key-value store. A write succeeds only after a majority has stored it on disk.
 
-**In scope**
+**In scope for v1**
 
 - Leader election with randomized timeouts
 - Log replication to all followers, with the commit rule from the Raft paper
@@ -16,11 +16,14 @@ v1 is a 5-node Raft cluster in Go that elects a leader, replicates a log to ever
 - Tests that partition, delay, and crash nodes, plus a linearizability check
 - A `docker compose` demo that starts 5 nodes, plus a script that kills the leader
 
-**Out of scope for v1**
+v1 started with a fixed set of 5 nodes and wrote every read to the log. Membership changes (v1.4) and ReadIndex reads (v1.1) came later.
 
-- Cluster membership changes (added after v1.3.0; see Membership changes)
-- Lease-based reads (ReadIndex reads were added after v1.0.0; see Reads)
-- Multi-Raft, sharding, auth, TLS
+**Out of scope**
+
+- Lease-based reads: they save the read's heartbeat round but depend on bounded clock drift. ReadIndex reads don't (see Reads).
+- Multi-Raft and sharding: one Raft group holds the whole store.
+- Authentication and TLS: run the cluster on a trusted network.
+- A store larger than memory (see Snapshots and log compaction, Costs and limits).
 
 ## Architecture
 
@@ -33,20 +36,22 @@ Each node is one Go binary with five parts. Only `internal/raft` knows the proto
  +-------------- raftkv node (cmd/raftkv) ------------------+
  |  API server              --->  KV state machine          |
  |  leader redirect,               internal/kv, in-memory   |
- |  client dedupe,                 map, applies committed   |
- |  waits until applied            entries                  |
+ |  sessions, ReadIndex,           map and session table;   |
+ |  waits until applied            applies what commits     |
  |        | propose                    ^ apply              |
  |        v                            |                    |
  |  Raft core (internal/raft) ---------+---> Storage        |
  |  election, replication,                  state file:     |
- |  commit rule, apply loop                 term, vote;     |
- |        ^                                 log file with   |
+ |  commit rule, apply loop,                term, vote;     |
+ |  snapshots, membership                   log file and    |
+ |        ^                                 snapshot file,  |
  |        v                                 CRC, fsync      |
  |  Transport (gRPC)                                        |
- |  RequestVote, AppendEntries, 100 ms RPC timeout          |
+ |  RequestVote, AppendEntries, InstallSnapshot(Chunk),     |
+ |  TimeoutNow; timeouts scaled to message size             |
  +--------|-------------------------------------------------+
           v
-     4 other nodes (5-node cluster, over gRPC)
+     the other members (5 to start, over gRPC)
 ```
 
 A client request enters the API server, which proposes it to the Raft core. The core persists to storage, replicates through the transport to the peers, and applies committed entries to the KV map. Nodes talk over gRPC, with the RPCs defined in one proto file. The cluster starts as the 5 nodes in a config file; servers can be added and removed later (see Membership changes).
@@ -114,7 +119,7 @@ The leader is the only node that accepts writes. An entry is committed once a ma
 **Leader rules**
 
 1. Keep `nextIndex` and `matchIndex` per follower. After election, `nextIndex` = last log index + 1 and `matchIndex` = 0.
-2. On rejection, decrement `nextIndex` and retry. v1 may add the paper's faster backup (follower returns its conflicting term and the first index of that term) if tests show slow catch-up.
+2. On rejection, decrement `nextIndex` and retry at once. The paper's faster backup (the follower returns its conflicting term and the first index of that term) is not implemented. A follower with a long conflicting tail, such as a deposed leader holding many uncommitted entries, backs up one entry per round trip; the tests haven't shown that to matter. A server that joins empty starts at the leader's oldest entry instead, so it gets the snapshot or the whole log after one failed check.
 3. On success, set `matchIndex` to `prevLogIndex + len(entries)` and `nextIndex` to `matchIndex + 1`.
 4. Advance `commitIndex` to the highest N where a majority has `matchIndex ≥ N` **and** `log[N].term == currentTerm`. The term check is the Figure 8 rule: without it, a new leader can "commit" an old entry that a later leader overwrites.
 5. Right after election, append one no-op entry in the new term, so earlier entries can commit without waiting for a client write.
@@ -317,7 +322,7 @@ The code must keep the five properties from Figure 3 of the Raft paper. The test
 | Leader Completeness | A committed entry is in every later leader's log | Granting votes without the up-to-date log check |
 | State Machine Safety | No two nodes apply different commands at one index | Committing old-term entries by counting replicas (Figure 8) |
 
-An earlier attempt at this project had these bugs. Each gets a test before v1 ships:
+An earlier attempt at this project had these bugs. Each has a test:
 
 - [x] Unacknowledged writes returned as success
 - [x] Votes granted with no log check
@@ -338,20 +343,24 @@ Most Raft bugs only show up under partitions and crashes, so the core runs again
 5. **Linearizability:** record every client call with start and end times, then check the history with [Porcupine](https://github.com/anishathalye/porcupine).
 6. **Always** run `go test -race`, and run the random scenarios many times with different seeds.
 
-## Milestones
+## History
 
-The plan has no slack: each stage gets about a week, and replication is the one most likely to overrun. If it slips past Dec 22, cut the docker demo, not the tests.
+The v1 plan gave each stage about a week: the design by Dec 7, then election, replication, the KV store and the demo, with the repo public on Dec 31. All of it was merged by Dec 9, and v1.0.0 was tagged that day. The releases since added what v1 left out:
 
-| Stage | Dates (2026) |
-| --- | --- |
-| Design doc agreed | Dec 3 – Dec 7 |
-| Election + simulated network | Dec 8 – Dec 13 |
-| Replication + disk | Dec 14 – Dec 20 |
-| KV store + client | Dec 21 – Dec 26 |
-| Tests, README, demo | Dec 27 – Dec 30 |
-| Publish the repo | Dec 31 |
+| Release | Date (2026) | Added |
+| --- | --- | --- |
+| v1.0.0 | Dec 9 | Election, replication, durable state, the KV store with client-ID dedupe, the Docker demo |
+| v1.1.0 | Dec 9 | ReadIndex reads, about 50× faster than reads through the log |
+| v1.2.0 | Dec 9 | PreVote and check-quorum |
+| v1.3.0 | Dec 9 | Snapshots, log compaction and InstallSnapshot; transfer timeouts scaled to size |
+| v1.4.0 | Dec 9 | Membership changes, one server at a time; staticcheck and fuzzing in CI |
+| v1.5.0 | Dec 10 | Leadership transfer |
+| v1.6.0 | Dec 10 | Client sessions that expire through the log |
+| v1.7.0 | Dec 10 | The cluster version check |
+| v1.8.0 | Dec 10 | Snapshots sent in pieces; AppendEntries batches capped by size |
+| v1.9.0 | Dec 11 | Hardening: dependency updates, review fixes, chaos tests over hundreds of seeds |
 
-Each stage ends with its tests green under `-race`; nothing moves on with failing scenarios.
+Each release ended with its tests green under `-race` and its rules checked by breaking them on purpose. [CHANGELOG.md](CHANGELOG.md) has the details.
 
 ## Decisions
 
