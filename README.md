@@ -6,9 +6,9 @@ A replicated key-value store built on the [Raft](https://raft.github.io/raft.pdf
 
 A 5-node cluster keeps serving `Put`, `Get` and `Delete` while up to 2 nodes are down or cut off. Every operation is linearizable: once a write is acknowledged, every later read sees it, whichever node it goes to and whatever failed in between.
 
-**Status:** in active development; each release is listed under [Releases](https://github.com/Cletches/raftkv/releases). The design and its trade-offs are in [DESIGN.md](DESIGN.md).
+**Status:** complete. Everything planned has shipped, and the remaining limits are deliberate (see [Limitations](#limitations)). [CHANGELOG.md](CHANGELOG.md) lists every release with its upgrade notes, and [DESIGN.md](DESIGN.md) explains the design and its trade-offs.
 
-## What v1 guarantees
+## What it guarantees
 
 - **No lost writes.** A write is acknowledged only after a majority of nodes have it on disk (fsynced), so it survives any 2 nodes crashing.
 - **No stale reads, without logging them.** Before answering a read, the leader confirms with a majority that it still leads (ReadIndex). A deposed or cut-off leader can't, so it never answers from old data. Reads write nothing to disk.
@@ -52,7 +52,7 @@ docker compose --profile join down -v     # stop and delete the data
 
 ## Run it without Docker
 
-Needs Go 1.26 or later; the `go` command fetches Go 1.27.5, the toolchain `go.mod` names, if you have an older one. From a clone of this repo:
+Builds with Go 1.27.5, the toolchain `go.mod` names. Any `go` command from Go 1.21 on downloads it automatically, unless `GOTOOLCHAIN=local` is set; then you need Go 1.26 or later. From a clone of this repo:
 
 ```sh
 go build -o bin/ ./cmd/...
@@ -216,7 +216,7 @@ make fuzz    # each fuzz target for 30s; FUZZTIME=2m to change
 
 ## Limitations
 
-v1 deliberately leaves these out (see [DESIGN.md](DESIGN.md)):
+These are deliberate (see [DESIGN.md](DESIGN.md)):
 
 - **The state lives in memory.** The whole store, and a snapshot of it while one is taken or restored, must fit in each node's memory. One value must stay under 256 MiB, the gRPC message limit. A node older than v1.8 can only take snapshots under that limit too.
 - **Membership changes go one server at a time.**
