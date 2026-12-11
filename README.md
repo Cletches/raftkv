@@ -52,7 +52,7 @@ docker compose --profile join down -v     # stop and delete the data
 
 ## Run it without Docker
 
-Builds with Go 1.27.5, the toolchain `go.mod` names. Any `go` command from Go 1.21 on downloads it automatically, unless `GOTOOLCHAIN=local` is set; then you need Go 1.26 or later. From a clone of this repo:
+Inside the repo, the `go` command builds with Go 1.27.5, the toolchain `go.mod` names, and downloads it if yours is older. That works with Go 1.21 or later, or with Go 1.26 or later if `GOTOOLCHAIN=local` is set. From a clone of this repo:
 
 ```sh
 go build -o bin/ ./cmd/...
@@ -73,7 +73,13 @@ pkill -f bin/raftkv                      # stop everything
 
 Each node keeps its data in `data/<id>/`, so a restarted node picks up where it left off.
 
-Or install the binaries with `go install github.com/Cletches/raftkv/cmd/...@latest`.
+Or install the binaries without cloning:
+
+```sh
+GOTOOLCHAIN=go1.27.5 go install github.com/Cletches/raftkv/cmd/...@latest
+```
+
+`go install` ignores the toolchain line in `go.mod` and builds with your own Go, and the binaries carry its standard library. The `GOTOOLCHAIN` setting makes it use Go 1.27.5; without it, use Go 1.26.12 or later, which has the standard library's security fixes.
 
 ## Usage
 
@@ -204,9 +210,7 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 - **Storage.** Round trips and corruption detection for the state, log and snapshot files; compacting the log, and reopening it afterwards; recovery from a torn write at the end of the log.
 - **Fuzzing.** The state, snapshot, log and membership decoders, reading a snapshot file in pieces (which must accept exactly what reading it whole accepts), the KV snapshot decoder, and the apply path get arbitrary bytes. They must reject bad input cleanly or accept it exactly: what decodes must re-encode to something that decodes the same, and a log must scan the same way after its torn tail is cut.
 
-CI runs `gofmt`, `go vet`, `staticcheck`, `go test -race -count=3 ./...` and 10 seconds of fuzzing per target on every push and pull request:
-
-![A passing GitHub Actions run: the gofmt, vet and test steps all succeed, with the race-enabled test step taking 2m 21s.](docs/images/ci-run.png)
+CI runs `gofmt`, `go vet`, `staticcheck`, `go test -race -count=3 ./...` and 10 seconds of fuzzing per target on every push and pull request. A full run takes 5 to 7 minutes; see the [latest runs](https://github.com/Cletches/raftkv/actions/workflows/ci.yml).
 
 ```sh
 make test    # go vet + go test -race

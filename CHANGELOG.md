@@ -10,7 +10,7 @@ The final release: no new features, and nothing changes for clients or data dire
 
 ### Changed
 
-- **Builds with Go 1.27.5** (`toolchain go1.27.5`) **and needs at least Go 1.26** (`go 1.26.0`; it was 1.24). Any `go` command from Go 1.21 on downloads 1.27.5 itself. With `GOTOOLCHAIN=local`, Go 1.24 and 1.25 can no longer build raftkv.
+- **Go 1.26 or later** (`go 1.26.0`; it was 1.24). In a clone, any `go` command from Go 1.21 on builds with Go 1.27.5 (`toolchain go1.27.5`), downloading it if needed. `go install …@version` ignores the toolchain line and uses your own Go, and the binaries carry that Go's standard library: built with Go 1.26.5 they have 17 known vulnerabilities, all fixed by Go 1.26.12. Install with `GOTOOLCHAIN=go1.27.5`, or with Go 1.26.12 or later.
 - Dependencies updated: gRPC v1.85.1, protobuf v1.36.12, and `golang.org/x/net`, `x/sys` and `x/text`. Before the update, `govulncheck` reported 15 vulnerabilities reachable from raftkv's code, in gRPC, `x/net` and the Go 1.26.5 standard library. It reports none now.
 - The Docker image builds on `golang:1.27-alpine` and runs on `alpine:3.23`.
 - `staticcheck` is pinned to v0.8.2, which reads Go 1.27 code.
