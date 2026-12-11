@@ -359,6 +359,7 @@ The v1 plan gave each stage about a week: the design by Dec 7, then election, re
 | v1.7.0 | Dec 10 | The cluster version check |
 | v1.8.0 | Dec 10 | Snapshots sent in pieces; AppendEntries batches capped by size |
 | v1.9.0 | Dec 11 | Hardening: dependency updates, review fixes, chaos tests over hundreds of seeds |
+| v1.9.1 | Dec 11 | Requires Go 1.26.12, so `go install` never builds with an unpatched standard library |
 
 Each release ended with its tests green under `-race` and its rules checked by breaking them on purpose. [CHANGELOG.md](CHANGELOG.md) has the details.
 
