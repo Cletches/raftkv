@@ -204,9 +204,7 @@ Most Raft bugs only appear under crashes and partitions, so the tests create ple
 - **Storage.** Round trips and corruption detection for the state, log and snapshot files; compacting the log, and reopening it afterwards; recovery from a torn write at the end of the log.
 - **Fuzzing.** The state, snapshot, log and membership decoders, reading a snapshot file in pieces (which must accept exactly what reading it whole accepts), the KV snapshot decoder, and the apply path get arbitrary bytes. They must reject bad input cleanly or accept it exactly: what decodes must re-encode to something that decodes the same, and a log must scan the same way after its torn tail is cut.
 
-CI runs `gofmt`, `go vet`, `staticcheck`, `go test -race -count=3 ./...` and 10 seconds of fuzzing per target on every push and pull request:
-
-![A passing GitHub Actions run: the gofmt, vet and test steps all succeed, with the race-enabled test step taking 2m 21s.](docs/images/ci-run.png)
+CI runs `gofmt`, `go vet`, `staticcheck`, `go test -race -count=3 ./...` and 10 seconds of fuzzing per target on every push and pull request. A full run takes 5 to 7 minutes; see the [latest runs](https://github.com/Cletches/raftkv/actions/workflows/ci.yml).
 
 ```sh
 make test    # go vet + go test -race
